@@ -281,7 +281,9 @@ class CRMRepository:
         error_subcode: int | None = None,
     ) -> None:
         ranks = {"pending": 0, "accepted": 1, "sent": 2, "delivered": 3, "read": 4}
-        throttle_codes = {4, 17, 32, 613, 80008, 130429, 131048}
+        # Account-wide sender throttle codes. Note: 130429 is a per-recipient marketing
+        # frequency cap delivered via webhook status and must not lock out the entire sender.
+        throttle_codes = {4, 17, 32, 613, 80008, 131048}
 
         def should_advance(current: str, incoming: str) -> bool:
             if current in {"read", "failed"}:
