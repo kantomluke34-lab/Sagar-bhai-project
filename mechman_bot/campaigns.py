@@ -16,7 +16,7 @@ from xlrd import open_workbook
 
 from .dm_flows import campaign_entry_choices, normalize_reply
 from .repository import CRMRepository
-from .waba import WABAClient, WABAError
+from .waba import CAMPAIGN_MIN_SEND_DELAY, CAMPAIGN_RETRY_SEND_DELAY, WABAClient, WABAError
 
 LOGGER = logging.getLogger(__name__)
 PHONE_HINTS = {"phone", "mobile", "number", "whatsapp", "contact", "cell", "tel", "mob"}
@@ -135,6 +135,7 @@ class CampaignScheduler:
         self.media_root = Path(media_root)
         self.poll_seconds = max(5, poll_seconds)
         self.dm_flow_engine = dm_flow_engine
+        self._next_send_at = 0.0
         self._task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
 
@@ -192,6 +193,15 @@ class CampaignScheduler:
     async def _deliver(self, claimed: dict[str, Any]) -> None:
         campaign = claimed["campaign"]
         run = claimed["run"]
+        source_run_id = campaign.get("retry_of_run_id")
+        minimum_delay = CAMPAIGN_RETRY_SEND_DELAY if source_run_id else CAMPAIGN_MIN_SEND_DELAY
+        send_delay = max(minimum_delay, float(campaign.get("throttle_seconds") or 0))
+        if campaign.get("source_type") == "retry" and not source_run_id:
+            await self.repository.fail_campaign_run(
+                campaign["id"], run["id"], "Retry history is unavailable. Verify delivery before sending again.",
+                pending_status="uncertain",
+            )
+            return
         template = claimed["template"]
         asset = claimed.get("asset")
         quick_reply_payloads: list[str] | None = None
@@ -235,7 +245,11 @@ class CampaignScheduler:
             media_id = await self.waba.upload_media(path, asset["mime_type"])
             await self.repository.set_asset_meta_id(asset["id"], media_id)
 
+        loop = asyncio.get_running_loop()
         for delivery in claimed["deliveries"]:
+            remaining = self._next_send_at - loop.time()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
             state = await self.repository.campaign_status(campaign["id"])
             if state in {"paused", "cancelled"}:
                 await self.repository.interrupt_campaign_run(campaign["id"], run["id"], state)
@@ -244,8 +258,10 @@ class CampaignScheduler:
                 await self.repository.fail_campaign_run(
                     campaign["id"],
                     run["id"],
-                    "[meta_throttled] Meta temporarily limited this sender. Sending stopped; retry after 15 minutes.",
+                    "[meta_throttled] Meta temporarily limited this sender. The retry will wait for the cooldown.",
                 )
+                return
+            if state != "running":
                 return
             send_started = False
             try:
@@ -259,6 +275,10 @@ class CampaignScheduler:
                 parameters = render_parameters(
                     campaign.get("parameter_mapping", []), delivery["variables"]
                 )
+                if source_run_id and not await self.repository.reserve_campaign_retry(
+                    source_run_id, delivery["delivery_id"], delivery["phone"]
+                ):
+                    continue
                 send_started = True
                 wa_id = await self.waba.send_template(
                     delivery["phone"],
@@ -269,6 +289,7 @@ class CampaignScheduler:
                     header_media_id=media_id,
                     header_filename=asset.get("original_name") if asset else None,
                     quick_reply_payloads=quick_reply_payloads,
+                    callback_data=f"campaign-delivery:{delivery['delivery_id']}",
                 )
                 if not wa_id:
                     raise ValueError("Meta returned no message ID; verify delivery before retrying")
@@ -288,21 +309,25 @@ class CampaignScheduler:
                             },
                         )
             except WABAError as exc:
-                if exc.is_throttle:
+                if exc.is_throttle and not exc.outcome_unknown:
                     throttle_message = (
                         "[meta_throttled] Meta temporarily limited this sender. "
-                        "Sending stopped to protect account quality; retry failed recipients after 15 minutes."
+                        "The retry will wait for the cooldown."
                     )
                     await self.repository.mark_campaign_delivery(
                         delivery["delivery_id"], "failed", error=throttle_message
                     )
-                    await self.repository.trip_waba_throttle(throttle_message)
+                    if not exc.cooldown_active:
+                        await self.repository.trip_waba_throttle(throttle_message, exc.retry_after)
                     await self.repository.fail_campaign_run(
                         campaign["id"], run["id"], throttle_message
                     )
                     return
                 await self.repository.mark_campaign_delivery(
-                    delivery["delivery_id"], "failed", error=str(exc)[:2000]
+                    delivery["delivery_id"],
+                    "uncertain" if exc.outcome_unknown else "failed",
+                    error=str(exc)[:2000],
+                    meta_error_code=exc.code,
                 )
             except Exception as exc:
                 await self.repository.mark_campaign_delivery(
@@ -315,9 +340,9 @@ class CampaignScheduler:
                         else str(exc)[:2000]
                     ),
                 )
-            throttle = float(campaign.get("throttle_seconds") or 0)
-            if throttle:
-                await asyncio.sleep(throttle)
+            finally:
+                if send_started:
+                    self._next_send_at = loop.time() + send_delay
         await self.repository.finish_campaign_run(campaign["id"], run["id"])
 
 

@@ -39,6 +39,47 @@ from .database import (
     as_dict,
 )
 from .dm_flows import FlowGraph, graph_checksum, graph_indexes
+from .waba import CAMPAIGN_RETRY_SEND_DELAY, SENDER_THROTTLE_CODES
+
+THROTTLE_SETTING = "waba_throttle"
+RETRY_BACKOFF_MINUTES = (15, 30, 60, 120)
+
+
+def _cooldown_until(setting: AppSetting | None) -> datetime | None:
+    if setting:
+        try:
+            until = datetime.fromisoformat(str(setting.value.get("until")))
+            return until if until.tzinfo else None
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _retryable_delivery(delivery: CampaignDelivery) -> bool:
+    error = (delivery.error or "").lower()
+    return (
+        delivery.status == "failed"
+        and not (delivery.delivered_at or delivery.read_at)
+        and delivery.meta_error_code not in {131026, 131049, 131050}
+        and not any(
+            phrase in error
+            for phrase in ("undeliverable", "healthy ecosystem", "verify delivery", "no longer opted in")
+        )
+        and (
+            not delivery.wa_message_id
+            or delivery.meta_error_code is not None
+            or bool(error)
+        )
+    )
+
+
+def _rate_limited_delivery(delivery: CampaignDelivery) -> bool:
+    error = (delivery.error or "").lower()
+    return (
+        delivery.meta_error_code in SENDER_THROTTLE_CODES
+        or error.startswith("[meta_throttled]")
+        or "too many messages sent from this phone number" in error
+    )
 
 DEFAULT_NOTIFICATION_SETTINGS = {
     "reminder_enabled": True,
@@ -279,14 +320,19 @@ class CRMRepository:
         error: str | None = None,
         error_code: int | None = None,
         error_subcode: int | None = None,
+        *,
+        campaign_delivery_id: int | None = None,
     ) -> None:
-        ranks = {"pending": 0, "accepted": 1, "sent": 2, "delivered": 3, "read": 4}
-        # Account-wide sender throttle codes. Note: 130429 is a per-recipient marketing
-        # frequency cap delivered via webhook status and must not lock out the entire sender.
-        throttle_codes = {4, 17, 32, 613, 80008, 131048}
+        ranks = {"pending": 0, "sending": 0, "accepted": 1, "sent": 2, "delivered": 3, "read": 4}
+        sender_limited = status == "failed" and (
+            error_code in SENDER_THROTTLE_CODES
+            or (error_code is None and "too many messages sent from this phone number" in (error or "").lower())
+        )
 
         def should_advance(current: str, incoming: str) -> bool:
-            if current in {"read", "failed"}:
+            if current == "failed":
+                return incoming in {"delivered", "read"}
+            if current == "read":
                 return False
             if incoming == "failed":
                 return ranks.get(current, 0) < ranks["delivered"]
@@ -297,14 +343,40 @@ class CRMRepository:
             row = await session.scalar(
                 select(Message).where(Message.wa_message_id == wa_message_id).with_for_update()
             )
-            if row and should_advance(row.status, status):
+            message_changed = row is not None and should_advance(row.status, status)
+            if message_changed and row:
                 row.status = status
             delivery = await session.scalar(
                 select(CampaignDelivery)
                 .where(CampaignDelivery.wa_message_id == wa_message_id)
-                .with_for_update()
             )
-            if delivery and should_advance(delivery.status, status):
+            if delivery is None and campaign_delivery_id is not None:
+                # Meta can report a status before the send response reaches the worker.
+                candidate = await session.get(CampaignDelivery, campaign_delivery_id)
+                if candidate and (
+                    candidate.wa_message_id == wa_message_id
+                    or (
+                        candidate.wa_message_id is None
+                        and candidate.status in {"pending", "sending", "uncertain"}
+                    )
+                ):
+                    delivery = candidate
+            run = await session.get(CampaignRun, delivery.run_id) if delivery else None
+            if run and delivery:
+                # Campaign update paths acquire the campaign lock before the delivery lock.
+                await session.get(Campaign, run.campaign_id, with_for_update=True)
+                delivery = await session.get(
+                    CampaignDelivery, delivery.id, with_for_update=True, populate_existing=True
+                )
+                if delivery and (
+                    delivery.wa_message_id not in {None, wa_message_id}
+                    or (delivery.wa_message_id is None and delivery.status == "skipped")
+                ):
+                    delivery = None
+            delivery_changed = delivery is not None and should_advance(delivery.status, status)
+            if delivery_changed and delivery:
+                delivery.wa_message_id = wa_message_id
+                delivery.accepted_at = delivery.accepted_at or now
                 delivery.status = status
                 delivery.meta_error_code = error_code
                 delivery.meta_error_subcode = error_subcode
@@ -314,51 +386,53 @@ class CRMRepository:
                     delivery.read_at = now
                 elif status == "failed":
                     delivery.error = error or "Meta reported delivery failure"
-                run = await session.get(CampaignRun, delivery.run_id)
+                if status in {"delivered", "read"}:
+                    delivery.error = None
                 if run:
-                    if status == "failed" and error_code in throttle_codes:
-                        campaign = await session.get(
-                            Campaign, run.campaign_id, with_for_update=True
-                        )
-                        if campaign:
-                            campaign.throttled_until = now + timedelta(minutes=15)
-                            campaign.throttle_reason = (
-                                error or "Meta temporarily limited this sender"
-                            )
                     await self._refresh_campaign_counts(session, run.campaign_id)
-            if status == "failed" and error_code in throttle_codes:
+            if sender_limited and (message_changed or delivery_changed or not (row or delivery)):
                 await self._set_waba_throttle(
                     session,
                     error or "Meta temporarily limited this sender",
-                    now + timedelta(minutes=15),
+                    now=now,
                 )
-            if row or delivery or (status == "failed" and error_code in throttle_codes):
+            if row or delivery or sender_limited:
                 await session.commit()
 
-    async def _set_waba_throttle(self, session: Any, reason: str, until: datetime) -> None:
-        setting = await session.get(AppSetting, "waba_throttle", with_for_update=True)
-        value = {"until": until.isoformat(), "reason": reason[:500]}
-        if setting:
-            setting.value = value
+    async def _set_waba_throttle(
+        self, session: Any, reason: str, *, now: datetime, retry_after: int = 0
+    ) -> None:
+        await session.execute(
+            pg_insert(AppSetting).values(key=THROTTLE_SETTING, value={}).on_conflict_do_nothing()
+        )
+        setting = await session.get(AppSetting, THROTTLE_SETTING, with_for_update=True)
+        until = _cooldown_until(setting)
+        level = setting.value.get("level", 0)
+        if not isinstance(level, int):
+            level = 0
+        level = min(max(level, 0), len(RETRY_BACKOFF_MINUTES) - 1)
+        provider_until = now + timedelta(seconds=retry_after)
+        if until and until > now:
+            # Webhooks from one batch share its cooldown instead of each doubling it.
+            until = max(until, provider_until)
         else:
-            session.add(AppSetting(key="waba_throttle", value=value))
+            level = min(level + 1, len(RETRY_BACKOFF_MINUTES) - 1) if (
+                until and now - until < timedelta(hours=24)
+            ) else 0
+            until = max(now + timedelta(minutes=RETRY_BACKOFF_MINUTES[level]), provider_until)
+        setting.value = {"until": until.isoformat(), "reason": reason[:500], "level": level}
 
-    async def trip_waba_throttle(self, reason: str, minutes: int = 15) -> None:
+    async def trip_waba_throttle(self, reason: str, retry_after: int = 0) -> None:
         async with self.database.session_factory() as session:
             await self._set_waba_throttle(
-                session, reason, datetime.now(UTC) + timedelta(minutes=minutes)
+                session, reason, now=datetime.now(UTC), retry_after=retry_after
             )
             await session.commit()
 
     async def waba_throttled(self) -> bool:
         async with self.database.session_factory() as session:
-            setting = await session.get(AppSetting, "waba_throttle")
-            if not setting:
-                return False
-            try:
-                return datetime.fromisoformat(str(setting.value.get("until"))) > datetime.now(UTC)
-            except (TypeError, ValueError):
-                return False
+            until = _cooldown_until(await session.get(AppSetting, THROTTLE_SETTING))
+            return until is not None and until > datetime.now(UTC)
 
     async def create_meeting(
         self, data: dict[str, Any], changed_by: str = "booking_form"
@@ -1586,6 +1660,8 @@ class CRMRepository:
                 raise ValueError("Campaign not found")
             if original.archived_at:
                 raise ValueError("Archived campaigns cannot be retried")
+            if original.source_type == "retry" and original.retry_of_run_id is None:
+                raise ValueError("Retry history is unavailable. Verify delivery before sending again.")
             last_run = await session.scalar(
                 select(CampaignRun)
                 .where(CampaignRun.campaign_id == campaign_id)
@@ -1595,45 +1671,41 @@ class CRMRepository:
             )
             if not last_run:
                 raise ValueError("Campaign has not run yet")
-            throttled = await session.scalar(
-                select(CampaignDelivery.id)
-                .where(
-                    CampaignDelivery.run_id == last_run.id,
-                    CampaignDelivery.error.like("[meta_throttled]%"),
-                )
-                .limit(1)
-            )
-            if (
-                throttled
-                and last_run.finished_at
-                and last_run.finished_at > datetime.now(UTC) - timedelta(minutes=15)
-            ):
-                raise ValueError(
-                    "Meta temporarily limited this sender. Wait 15 minutes from the failed run before retrying."
-                )
+            if last_run.status in {"running", "paused", "scheduled"} or not last_run.finished_at:
+                raise ValueError("Wait for the campaign run to finish before retrying")
             existing_retry = await session.scalar(
                 select(Campaign).where(Campaign.retry_of_run_id == last_run.id)
             )
             if existing_retry:
                 return as_dict(existing_retry)
-            failed = (
-                (
-                    await session.execute(
-                        select(CampaignRecipient)
-                        .join(
-                            CampaignDelivery, CampaignDelivery.recipient_id == CampaignRecipient.id
-                        )
-                        .where(
-                            CampaignDelivery.run_id == last_run.id,
-                            CampaignDelivery.status == "failed",
-                        )
-                    )
+            rows = (await session.execute(
+                select(CampaignRecipient, CampaignDelivery)
+                .join(CampaignDelivery, CampaignDelivery.recipient_id == CampaignRecipient.id)
+                .where(
+                    CampaignDelivery.run_id == last_run.id,
+                    CampaignDelivery.status == "failed",
                 )
-                .scalars()
-                .all()
-            )
+            )).all()
+            failed = [(recipient, delivery) for recipient, delivery in rows if _retryable_delivery(delivery)]
             if not failed:
-                raise ValueError("There are no failed deliveries to retry")
+                raise ValueError("There are no eligible failed deliveries to retry")
+            now = datetime.now(UTC)
+            cooldown = _cooldown_until(await session.get(AppSetting, THROTTLE_SETTING))
+            latest_failure = max(delivery.updated_at for _, delivery in failed)
+            scheduled_at = max(
+                now, cooldown or now, original.throttled_until or now,
+                latest_failure + timedelta(minutes=RETRY_BACKOFF_MINUTES[0]),
+            )
+            if any(_rate_limited_delivery(delivery) for _, delivery in failed):
+                # Also cover old runs whose rate limit predated the shared cooldown.
+                level = min(
+                    len(await self._retry_run_ids(session, original.retry_of_run_id)),
+                    len(RETRY_BACKOFF_MINUTES) - 1,
+                )
+                scheduled_at = max(
+                    scheduled_at,
+                    latest_failure + timedelta(minutes=RETRY_BACKOFF_MINUTES[level]),
+                )
             retry = Campaign(
                 name=f"{original.name} — retry",
                 template_id=original.template_id,
@@ -1641,18 +1713,18 @@ class CRMRepository:
                 dm_flow_version_id=original.dm_flow_version_id,
                 source_type="retry",
                 schedule_type="once",
-                scheduled_at=datetime.now(UTC),
+                scheduled_at=scheduled_at,
                 timezone=original.timezone,
                 status="scheduled",
                 parameter_mapping=original.parameter_mapping,
-                throttle_seconds=original.throttle_seconds,
+                throttle_seconds=max(CAMPAIGN_RETRY_SEND_DELAY, original.throttle_seconds),
                 total_recipients=len(failed),
                 created_by=created_by,
                 retry_of_run_id=last_run.id,
             )
             session.add(retry)
             await session.flush()
-            for source in failed:
+            for source, _ in failed:
                 session.add(
                     CampaignRecipient(
                         campaign_id=retry.id,
@@ -1668,6 +1740,43 @@ class CRMRepository:
             await session.commit()
             await session.refresh(retry)
             return as_dict(retry)
+
+    async def _retry_run_ids(self, session: Any, source_run_id: int | None) -> list[int]:
+        if source_run_id is None:
+            return []
+        ancestors = select(CampaignRun.id).where(CampaignRun.id == source_run_id).cte(recursive=True)
+        ancestors = ancestors.union(
+            select(Campaign.retry_of_run_id)
+            .join(CampaignRun, CampaignRun.campaign_id == Campaign.id)
+            .join(ancestors, CampaignRun.id == ancestors.c.id)
+            .where(Campaign.retry_of_run_id.is_not(None))
+        )
+        return list(await session.scalars(select(ancestors.c.id)))
+
+    async def reserve_campaign_retry(
+        self, source_run_id: int, delivery_id: int, phone: str
+    ) -> bool:
+        async with self.database.session_factory() as session:
+            run_ids = await self._retry_run_ids(session, source_run_id)
+            rows = (await session.scalars(
+                select(CampaignDelivery)
+                .join(CampaignRecipient, CampaignRecipient.id == CampaignDelivery.recipient_id)
+                .where(CampaignDelivery.run_id.in_(run_ids), CampaignRecipient.phone == phone)
+                .order_by(CampaignDelivery.id)
+                .with_for_update(of=CampaignDelivery)
+            )).all()
+            eligible = bool(rows) and all(_retryable_delivery(row) for row in rows)
+            reservation = await session.scalar(
+                update(CampaignDelivery)
+                .where(CampaignDelivery.id == delivery_id, CampaignDelivery.status == "pending")
+                .values(
+                    status="sending" if eligible else "skipped",
+                    error=None if eligible else "Previous delivery status makes this retry ineligible",
+                )
+                .returning(CampaignDelivery.id)
+            )
+            await session.commit()
+            return eligible and reservation is not None
 
     async def archive_campaign(
         self, campaign_id: int, confirm_name: str, actor: str
@@ -1720,16 +1829,17 @@ class CRMRepository:
 
     async def claim_due_campaign(self) -> dict[str, Any] | None:
         async with self.database.session_factory() as session:
-            throttle = await session.get(AppSetting, "waba_throttle")
-            if throttle:
-                try:
-                    if datetime.fromisoformat(str(throttle.value.get("until"))) > datetime.now(UTC):
-                        return None
-                except (TypeError, ValueError):
-                    pass
+            now = datetime.now(UTC)
+            cooldown = _cooldown_until(await session.get(AppSetting, THROTTLE_SETTING))
+            if cooldown and cooldown > now:
+                return None
             campaign = await session.scalar(
                 select(Campaign)
-                .where(Campaign.status == "scheduled", Campaign.scheduled_at <= datetime.now(UTC))
+                .where(
+                    Campaign.status == "scheduled",
+                    Campaign.scheduled_at <= now,
+                    or_(Campaign.throttled_until.is_(None), Campaign.throttled_until <= now),
+                )
                 .order_by(Campaign.scheduled_at)
                 .with_for_update(skip_locked=True)
                 .limit(1)
@@ -1807,7 +1917,7 @@ class CRMRepository:
                         update(CampaignDelivery)
                         .where(
                             CampaignDelivery.run_id == run.id,
-                            CampaignDelivery.status == "pending",
+                            CampaignDelivery.status.in_(("pending", "sending")),
                         )
                         .values(
                             status="uncertain",
@@ -1855,14 +1965,9 @@ class CRMRepository:
                 return "missing"
             if campaign.status in {"cancelled", "paused"}:
                 return str(campaign.status)
-            throttle = await session.get(AppSetting, "waba_throttle")
-            if throttle:
-                try:
-                    if datetime.fromisoformat(str(throttle.value.get("until"))) > datetime.now(UTC):
-                        return "throttled"
-                except (TypeError, ValueError):
-                    pass
-            if campaign.throttled_until and campaign.throttled_until > datetime.now(UTC):
+            now = datetime.now(UTC)
+            cooldown = _cooldown_until(await session.get(AppSetting, THROTTLE_SETTING))
+            if cooldown and cooldown > now or campaign.throttled_until and campaign.throttled_until > now:
                 return "throttled"
             return str(campaign.status)
 
@@ -1894,23 +1999,36 @@ class CRMRepository:
         wa_message_id: str | None = None,
         parameters: list[str] | None = None,
         error: str | None = None,
+        meta_error_code: int | None = None,
     ) -> None:
         async with self.database.session_factory() as session:
             row = await session.get(CampaignDelivery, delivery_id)
             if not row:
                 return
+            run = await session.get(CampaignRun, row.run_id)
+            if run:
+                await session.get(Campaign, run.campaign_id, with_for_update=True)
+            row = await session.get(
+                CampaignDelivery, delivery_id, with_for_update=True, populate_existing=True
+            )
+            if not row:
+                return
             # A successful acceptance commit may have completed even if its caller
             # lost the database response. Never downgrade that durable result.
-            if status == "uncertain" and row.status != "pending":
+            if row.status not in {"pending", "sending"}:
+                if status == "accepted" and row.wa_message_id == wa_message_id:
+                    row.rendered_parameters = parameters or []
+                    row.attempts += 1
+                    await session.commit()
                 return
             row.status = status
             row.wa_message_id = wa_message_id
             row.rendered_parameters = parameters or []
             row.error = error
+            row.meta_error_code = meta_error_code
             row.attempts += 1
             if status == "accepted":
                 row.accepted_at = datetime.now(UTC)
-            run = await session.get(CampaignRun, row.run_id)
             if run:
                 await self._refresh_campaign_counts(session, run.campaign_id)
             await session.commit()
@@ -2012,7 +2130,12 @@ class CRMRepository:
                 run.finished_at = datetime.now(UTC)
                 await session.execute(
                     update(CampaignDelivery)
-                    .where(CampaignDelivery.run_id == run_id, CampaignDelivery.status == "pending")
+                    .where(
+                        CampaignDelivery.run_id == run_id,
+                        CampaignDelivery.status.in_(("pending", "sending"))
+                        if pending_status == "uncertain"
+                        else CampaignDelivery.status == "pending",
+                    )
                     .values(status=pending_status, error=error)
                 )
             await session.flush()

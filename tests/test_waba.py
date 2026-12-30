@@ -116,7 +116,9 @@ async def test_all_sender_paths_honor_and_trip_shared_throttle(monkeypatch) -> N
         lambda **kwargs: async_client(
             transport=httpx.MockTransport(
                 lambda request: httpx.Response(
-                    429, json={"error": {"code": 131048, "message": "Sender throttled"}}
+                    429,
+                    headers={"Retry-After": "3600"},
+                    json={"error": {"code": 131048, "message": "Sender throttled"}},
                 )
             ),
             **kwargs,
@@ -129,7 +131,7 @@ async def test_all_sender_paths_honor_and_trip_shared_throttle(monkeypatch) -> N
 
     with pytest.raises(WABAError):
         await client.send_text("919876543210", "Hello")
-    on_throttle.assert_awaited_once()
+    on_throttle.assert_awaited_once_with("Meta API 429: Sender throttled", 3600)
 
     is_throttled.return_value = True
     with pytest.raises(WABAError, match="cooldown"):

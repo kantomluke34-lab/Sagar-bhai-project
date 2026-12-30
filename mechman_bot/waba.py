@@ -5,12 +5,18 @@ from __future__ import annotations
 import hashlib
 import hmac
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from .config import Settings
+
+SENDER_THROTTLE_CODES = frozenset({4, 17, 32, 613, 80007, 80008, 130429, 131048})
+CAMPAIGN_MIN_SEND_DELAY = 5
+CAMPAIGN_RETRY_SEND_DELAY = 10
 
 
 class WABAError(RuntimeError):
@@ -22,24 +28,37 @@ class WABAError(RuntimeError):
         subcode: int | None = None,
         http_status: int | None = None,
         outcome_unknown: bool = False,
+        retry_after: int = 0,
+        cooldown_active: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.subcode = subcode
         self.http_status = http_status
         self.outcome_unknown = outcome_unknown
+        self.retry_after = retry_after
+        self.cooldown_active = cooldown_active
 
     @property
     def is_throttle(self) -> bool:
-        return self.http_status == 429 or self.code in {
-            4,
-            17,
-            32,
-            613,
-            80008,
-            130429,
-            131048,
-        }
+        return self.code not in {131026, 131049, 131050, 131056} and (
+            self.http_status == 429 or self.code in SENDER_THROTTLE_CODES
+        )
+
+
+def _retry_after_seconds(value: str) -> int:
+    if not value:
+        return 0
+    try:
+        return max(0, int(value))
+    except ValueError:
+        try:
+            deadline = parsedate_to_datetime(value)
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=UTC)
+            return max(0, int((deadline - datetime.now(UTC)).total_seconds()) + 1)
+        except (ValueError, TypeError, OverflowError):
+            return 0
 
 
 def _response_error(response: httpx.Response, prefix: str = "Meta API") -> WABAError:
@@ -56,6 +75,8 @@ def _response_error(response: httpx.Response, prefix: str = "Meta API") -> WABAE
         code=error.get("code"),
         subcode=error.get("error_subcode"),
         http_status=response.status_code,
+        outcome_unknown=response.status_code >= 500,
+        retry_after=_retry_after_seconds(response.headers.get("Retry-After", "")),
     )
 
 
@@ -63,12 +84,12 @@ class WABAClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.base_url = f"https://graph.facebook.com/{settings.meta_api_version}"
-        self._on_throttle: Callable[[str], Awaitable[None]] | None = None
+        self._on_throttle: Callable[[str, int], Awaitable[None]] | None = None
         self._is_throttled: Callable[[], Awaitable[bool]] | None = None
 
     def set_throttle_hooks(
         self,
-        on_throttle: Callable[[str], Awaitable[None]],
+        on_throttle: Callable[[str, int], Awaitable[None]],
         is_throttled: Callable[[], Awaitable[bool]],
     ) -> None:
         self._on_throttle = on_throttle
@@ -79,6 +100,7 @@ class WABAClient:
             raise WABAError(
                 "Meta temporarily limited this sender. Try again after the cooldown.",
                 http_status=429,
+                cooldown_active=True,
             )
 
     @property
@@ -112,7 +134,8 @@ class WABAClient:
         if response.is_error:
             error = _response_error(response)
             if error.is_throttle and self._on_throttle:
-                await self._on_throttle(str(error))
+                await self._on_throttle(str(error), error.retry_after)
+                error.cooldown_active = True
             raise error
         return response.json()
 
@@ -209,6 +232,7 @@ class WABAClient:
         header_media_id: str | None = None,
         header_filename: str | None = None,
         quick_reply_payloads: list[str] | None = None,
+        callback_data: str | None = None,
     ) -> str:
         await self._ensure_sender_ready()
         components: list[dict[str, Any]] = []
@@ -249,6 +273,7 @@ class WABAClient:
                 "messaging_product": "whatsapp",
                 "to": phone,
                 "type": "template",
+                **({"biz_opaque_callback_data": callback_data} if callback_data else {}),
                 "template": {
                     "name": name,
                     "language": {"code": language},

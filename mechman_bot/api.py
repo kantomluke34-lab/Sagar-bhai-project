@@ -40,7 +40,7 @@ from .dm_flows import (
     normalize_reply,
 )
 from .repository import CRMRepository
-from .waba import WABAClient, WABAError
+from .waba import CAMPAIGN_MIN_SEND_DELAY, WABAClient, WABAError
 
 IST = ZoneInfo("Asia/Kolkata")
 BUSINESS_START = time(9, 0)
@@ -256,7 +256,7 @@ class CampaignCreate(BaseModel):
     parameter_mapping: list[str] = Field(default_factory=list, max_length=20)
     asset_id: int | None = None
     dm_flow_version_id: int | None = None
-    throttle_seconds: float = Field(default=1, ge=0, le=10)
+    throttle_seconds: float = Field(default=CAMPAIGN_MIN_SEND_DELAY, ge=0, le=10)
 
     @field_validator("consent_source", "consent_evidence", mode="before")
     @classmethod
@@ -1223,7 +1223,7 @@ def build_router(settings: Settings, repository: CRMRepository, waba: WABAClient
                     "timezone": "Asia/Kolkata",
                     "status": "scheduled",
                     "parameter_mapping": payload.parameter_mapping,
-                    "throttle_seconds": payload.throttle_seconds,
+                    "throttle_seconds": max(CAMPAIGN_MIN_SEND_DELAY, payload.throttle_seconds),
                     "created_by": str(user["username"]),
                     "idempotency_key": idempotency_key,
                     "request_hash": request_hash,

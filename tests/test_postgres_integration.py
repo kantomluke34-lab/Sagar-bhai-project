@@ -358,6 +358,62 @@ def test_postgres_auth_booking_and_calendar_api(tmp_path) -> None:
         client.portal.call(repo.update_message_status, "wamid.campaign.integration", "delivered")
         monotonic_detail = client.get(f"/api/campaigns/{campaign_id}", headers=headers).json()
         assert monotonic_detail["deliveries"][0]["status"] == "read"
+
+        async def verify_retry_after_rate_limit() -> None:
+            from sqlalchemy import select
+
+            from mechman_bot.database import AppSetting, Campaign, CampaignDelivery, CampaignRun
+
+            async with repo.database.session_factory() as session:
+                original = await session.get(Campaign, campaign_id)
+                delivery = await session.get(CampaignDelivery, monotonic_detail["deliveries"][0]["id"])
+                # Reset this synthetic delivery to the state before a Meta callback.
+                delivery.wa_message_id = None
+                delivery.status = "pending"
+                delivery.read_at = None
+                delivery.delivered_at = None
+                original.status = "completed"
+                await session.commit()
+
+            await repo.update_message_status(
+                "wamid.synthetic.rate-limit", "failed", "Throughput limited", 130429,
+                campaign_delivery_id=delivery.id,
+            )
+            await repo.mark_campaign_delivery(delivery.id, "accepted", wa_message_id="wamid.synthetic.rate-limit")
+            retry = await repo.retry_failed_campaign(campaign_id, "admin")
+            duplicate = await repo.retry_failed_campaign(campaign_id, "admin")
+            assert retry["id"] == duplicate["id"]
+            assert retry["throttle_seconds"] == 10
+            assert retry["scheduled_at"] > datetime.now(UTC) + timedelta(minutes=14)
+            assert await repo.claim_due_campaign() is None
+            async with repo.database.session_factory() as session:
+                setting = await session.get(AppSetting, "waba_throttle")
+                setting.value = {"until": (datetime.now(UTC) - timedelta(minutes=1)).isoformat(), "level": 0}
+                await session.commit()
+            await repo.trip_waba_throttle("Repeated limit")
+            async with repo.database.session_factory() as session:
+                setting = await session.get(AppSetting, "waba_throttle")
+                assert setting.value["level"] == 1
+                assert datetime.fromisoformat(setting.value["until"]) > datetime.now(UTC) + timedelta(minutes=29)
+                await session.delete(setting)
+                retry_row = await session.get(Campaign, retry["id"])
+                retry_row.scheduled_at = datetime.now(UTC) - timedelta(seconds=1)
+                await session.commit()
+
+            workload = await repo.claim_due_campaign()
+            assert workload["campaign"]["id"] == retry["id"]
+            queued = workload["deliveries"][0]
+            await repo.update_message_status("wamid.synthetic.rate-limit", "delivered")
+            assert not await repo.reserve_campaign_retry(retry["retry_of_run_id"], queued["delivery_id"], queued["phone"])
+            async with repo.database.session_factory() as session:
+                skipped = await session.get(CampaignDelivery, queued["delivery_id"])
+                assert skipped.status == "skipped"
+                assert await session.scalar(
+                    select(CampaignRun.id).where(CampaignRun.id == skipped.run_id)
+                ) == workload["run"]["id"]
+            await repo.finish_campaign_run(retry["id"], workload["run"]["id"])
+
+        client.portal.call(verify_retry_after_rate_limit)
         archived = client.delete(
             f"/api/campaigns/{campaign_id}",
             headers=headers,

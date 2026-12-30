@@ -85,6 +85,18 @@ class WebhookProcessor:
                 first_error = errors[0] if errors else {}
                 detail = first_error.get("error_data", {}).get("details")
                 error = detail or first_error.get("message") or first_error.get("title")
+                callback = str(status.get("biz_opaque_callback_data") or "")
+                delivery_key = callback.removeprefix("campaign-delivery:")
+                campaign_fields = {}
+                if (
+                    callback != delivery_key
+                    and len(delivery_key) <= 10
+                    and delivery_key.isascii()
+                    and delivery_key.isdecimal()
+                ):
+                    delivery_id = int(delivery_key)
+                    if 0 < delivery_id <= 2147483647:
+                        campaign_fields["campaign_delivery_id"] = delivery_id
                 await self.repository.update_message_status(
                     str(status["id"]),
                     str(status["status"]),
@@ -93,6 +105,7 @@ class WebhookProcessor:
                     int(first_error["error_subcode"])
                     if first_error.get("error_subcode") is not None
                     else None,
+                    **campaign_fields,
                 )
 
     async def _process_messages(self, value: dict[str, Any]) -> None:
