@@ -1,12 +1,35 @@
+import asyncio
 import hashlib
 import hmac
+import os
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
+from sqlalchemy import update
 
 from mechman_bot.config import Settings
+from mechman_bot.database import CampaignRecipientWindow, Database, WhatsAppSendPacing
+from mechman_bot.send_pacing import SendPacing
 from mechman_bot.waba import WABAClient, WABAError
+
+
+@pytest.mark.asyncio
+async def test_template_sync_uses_next_page_cursor_without_following_remote_url() -> None:
+    client = WABAClient(settings())
+    client._get = AsyncMock(side_effect=[
+        {
+            "data": [{"name": "first"}],
+            "paging": {"next": "https://graph.facebook.com/next", "cursors": {"after": "cursor"}},
+        },
+        {"data": [{"name": "second"}]},
+    ])
+    assert [item["name"] for item in await client.list_meta_templates()] == ["first", "second"]
+    first, second = client._get.await_args_list
+    assert first.args[0] == second.args[0]
+    assert second.args[1]["after"] == "cursor"
 
 
 def settings(**overrides) -> Settings:
@@ -136,6 +159,176 @@ async def test_all_sender_paths_honor_and_trip_shared_throttle(monkeypatch) -> N
     is_throttled.return_value = True
     with pytest.raises(WABAError, match="cooldown"):
         await client.send_template("919876543210", "welcome", "en_US")
+
+
+@pytest.mark.asyncio
+async def test_campaign_callback_can_decline_before_provider_call() -> None:
+    pacing = AsyncMock()
+    pacing.reserve.return_value = (0, "lease", False)
+    client = WABAClient(settings(), pacing=pacing)
+    client._post = AsyncMock()
+    before_send = AsyncMock(return_value=False)
+
+    result = await client.send_template(
+        "919876543210", "welcome", "en_US", campaign_delay=5, before_send=before_send
+    )
+
+    assert result is None
+    pacing.reserve.assert_awaited_once_with("919876543210", 10)
+    before_send.assert_awaited_once()
+    pacing.begin_campaign_attempt.assert_not_awaited()
+    client._post.assert_not_awaited()
+    pacing.finish_campaign.assert_awaited_once_with("lease", 0)
+
+
+@pytest.mark.asyncio
+async def test_campaign_gap_applies_after_attempt_with_unknown_outcome() -> None:
+    pacing = AsyncMock()
+    pacing.reserve.return_value = (0, "lease", False)
+    pacing.begin_campaign_attempt.return_value = True
+    client = WABAClient(settings(), pacing=pacing)
+    client._post = AsyncMock(side_effect=TimeoutError())
+    before_send = AsyncMock(return_value=True)
+
+    with pytest.raises(WABAError) as caught:
+        await client.send_template(
+            "919876543210", "welcome", "en_US", campaign_delay=10, before_send=before_send
+        )
+
+    assert caught.value.outcome_unknown
+    before_send.assert_awaited_once()
+    pacing.begin_campaign_attempt.assert_awaited_once_with("lease", "919876543210")
+    client._post.assert_awaited_once()
+    pacing.finish_campaign.assert_awaited_once_with("lease", 10)
+
+
+@pytest.mark.asyncio
+async def test_recipient_throttle_defers_pair_only() -> None:
+    pacing = AsyncMock()
+    pacing.reserve.return_value = (0, None, False)
+    client = WABAClient(settings(), pacing=pacing)
+    client._post = AsyncMock(side_effect=WABAError("Pair limited", code=131056, retry_after=22))
+    on_throttle = AsyncMock()
+    client.set_throttle_hooks(on_throttle, AsyncMock(return_value=False))
+
+    with pytest.raises(WABAError, match="Pair limited"):
+        await client.send_text("919876543210", "Hello")
+
+    pacing.defer_recipient.assert_awaited_once_with("919876543210", 22, occurred_at=None)
+    on_throttle.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_campaign_recipient_cap_reports_local_retry_before_dispatch() -> None:
+    pacing = AsyncMock()
+    pacing.reserve.return_value = (300, None, True)
+    client = WABAClient(settings(), pacing=pacing)
+    client._post = AsyncMock()
+    before_send = AsyncMock()
+    on_throttle = AsyncMock()
+    client.set_throttle_hooks(on_throttle, AsyncMock(return_value=False))
+
+    with pytest.raises(WABAError, match="local campaign recipient cap") as caught:
+        await client.send_template(
+            "919876543210", "welcome", "en_US", campaign_delay=10, before_send=before_send
+        )
+
+    assert caught.value.pacing_active
+    assert not caught.value.is_throttle
+    assert caught.value.retry_after == 301
+    client._post.assert_not_awaited()
+    before_send.assert_not_awaited()
+    on_throttle.assert_not_awaited()
+
+
+@pytest.mark.skipif(not os.environ.get("TEST_DATABASE_URL"), reason="PostgreSQL is not configured")
+@pytest.mark.asyncio
+async def test_two_workers_share_sender_pair_and_campaign_pacing(monkeypatch) -> None:
+    monkeypatch.setattr("mechman_bot.send_pacing.SENDER_SEND_GAP", timedelta(seconds=0.1))
+    database = Database(settings(database_url=os.environ["TEST_DATABASE_URL"]))
+    sender = uuid4().hex
+    try:
+        await database.create_schema()
+        first = SendPacing(database, sender)
+        second = SendPacing(database, sender)
+        claims = await asyncio.gather(
+            first.reserve("919876543210", 10), second.reserve("919876543211", 10)
+        )
+        grants = [token for wait, token, _ in claims if not wait]
+        assert len(grants) == 1 and grants[0]
+        assert 0 < next(wait for wait, _, _ in claims if wait) <= 60
+
+        await second.finish_campaign("stale-token", 0)
+        assert (await second.reserve("919876543212", 10))[0] > 10
+        await asyncio.sleep(0.11)
+        assert await second.reserve("919876543212", None) == (0, None, False)
+        await first.finish_campaign(grants[0], 10)
+        assert 9 < (await second.reserve("919876543213", 10))[0] <= 10
+        assert (await second.reserve("9876543212", None))[0] > 5
+
+        await second.defer_recipient("919876543214", 30)
+        assert (await first.reserve("919876543214", None))[0] > 25
+        await first.defer_recipient(
+            "919876543215", 0, occurred_at=datetime.now(UTC) - timedelta(minutes=1)
+        )
+        await asyncio.sleep(0.11)
+        assert await first.reserve("919876543215", None) == (0, None, False)
+    finally:
+        await database.dispose()
+
+
+@pytest.mark.skipif(not os.environ.get("TEST_DATABASE_URL"), reason="PostgreSQL is not configured")
+@pytest.mark.asyncio
+async def test_two_workers_share_a_rolling_campaign_recipient_cap() -> None:
+    database = Database(settings(database_url=os.environ["TEST_DATABASE_URL"]))
+    sender = uuid4().hex
+    phones = ["919876543210", "919876543211"]
+    try:
+        await database.create_schema()
+        first = SendPacing(database, sender, campaign_recipient_limit=1)
+        second = SendPacing(database, sender, campaign_recipient_limit=1)
+        claims = await asyncio.gather(
+            first.reserve(phones[0], 10), second.reserve(phones[1], 10)
+        )
+        winning_index = next(index for index, (wait, _, _) in enumerate(claims) if not wait)
+        winner = phones[winning_index]
+        waiting = phones[1 - winning_index]
+        campaign_lease = claims[winning_index][1]
+        assert campaign_lease
+        assert sum(bool(token) for _, token, _ in claims) == 1
+        assert await first.begin_campaign_attempt(campaign_lease, winner)
+        await first.finish_campaign(campaign_lease, 0)
+
+        wait, token, budget_blocked = await second.reserve(waiting, 10)
+        assert budget_blocked and token is None and 86390 < wait <= 86400
+        await _expire_sender_pacing(database, first)
+        assert await second.reserve(waiting, None) == (0, None, False)
+
+        await _expire_sender_pacing(database, first)
+        wait, token, budget_blocked = await second.reserve(winner[2:], 10)
+        assert not wait and token and not budget_blocked
+        await second.finish_campaign(token, 0)
+
+        async with database.session_factory() as session, session.begin():
+            await session.execute(
+                update(CampaignRecipientWindow)
+                .where(CampaignRecipientWindow.sender_id == sender)
+                .values(expires_at=datetime.now(UTC) - timedelta(seconds=1))
+            )
+        await _expire_sender_pacing(database, first)
+        wait, token, budget_blocked = await second.reserve(waiting, 10)
+        assert not wait and token and not budget_blocked
+    finally:
+        await database.dispose()
+
+
+async def _expire_sender_pacing(database: Database, pacing: SendPacing) -> None:
+    async with database.session_factory() as session, session.begin():
+        await session.execute(
+            update(WhatsAppSendPacing)
+            .where(WhatsAppSendPacing.key.startswith(pacing.sender_id + ":"))
+            .values(available_at=datetime.now(UTC) - timedelta(seconds=1))
+        )
 
 
 def test_handoff_asset_configuration_is_supported() -> None:

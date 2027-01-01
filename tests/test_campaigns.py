@@ -5,9 +5,25 @@ import pytest
 from openpyxl import Workbook
 
 from mechman_bot.api import CampaignCreate
-from mechman_bot.campaigns import CampaignScheduler, parse_recipient_file, render_parameters
+from mechman_bot.campaigns import (
+    CampaignScheduler,
+    infer_media_type,
+    parse_recipient_file,
+    render_parameters,
+)
 from mechman_bot.dm_flows import default_graph
 from mechman_bot.waba import WABAError
+
+
+async def _mock_send(*args, before_send, **kwargs):
+    return "wamid.campaign.1" if await before_send() else None
+
+
+@pytest.mark.parametrize("filename", ["invalid.xls", "invalid.xlsx"])
+def test_invalid_spreadsheet_returns_a_user_error(filename) -> None:
+    with pytest.raises(ValueError, match="could not be read"):
+        parse_recipient_file(filename, b"invalid spreadsheet")
+    assert infer_media_type("application/zip") is None
 
 
 def test_saved_audience_campaign_accepts_blank_irrelevant_consent_fields() -> None:
@@ -24,6 +40,7 @@ def test_saved_audience_campaign_accepts_blank_irrelevant_consent_fields() -> No
         }
     )
 
+    assert payload.throttle_seconds == 10
     assert payload.consent_source is None
     assert payload.consent_evidence is None
 
@@ -63,34 +80,33 @@ def test_parameter_mapping_rejects_missing_values() -> None:
 @pytest.mark.asyncio
 async def test_campaign_does_not_send_after_consent_is_revoked(tmp_path) -> None:
     repository = AsyncMock()
-    repository.campaign_status.return_value = "running"
-    repository.contact_opted_in.return_value = False
+    repository.reserve_campaign_delivery.return_value = False
     waba = AsyncMock()
+    waba.send_template.side_effect = _mock_send
     scheduler = CampaignScheduler(repository, waba, str(tmp_path))
     await scheduler._deliver(
         {
             "campaign": {"id": 1, "parameter_mapping": [], "throttle_seconds": 0},
-            "run": {"id": 2},
-            "template": {"name": "welcome", "language": "en"},
+            "run": {"id": 2, "worker_token": "worker"},
+            "template": {"status": "APPROVED", "name": "welcome", "language": "en"},
             "deliveries": [
                 {"delivery_id": 3, "contact_id": 4, "phone": "919876543210", "variables": {}}
             ],
         }
     )
-    waba.send_template.assert_not_awaited()
-    repository.mark_campaign_delivery.assert_awaited_once_with(
-        3, "failed", error="Contact is no longer opted in"
+    repository.reserve_campaign_delivery.assert_awaited_once_with(
+        1, 2, "worker", 3, "919876543210"
     )
+    repository.mark_campaign_delivery.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_campaign_delivery_starts_its_pinned_flow_execution(tmp_path) -> None:
     repository = AsyncMock()
     repository.get_dm_flow_version.return_value = {"id": 9, "graph": default_graph()}
-    repository.campaign_status.return_value = "running"
     repository.contact_opted_in.return_value = True
     waba = AsyncMock()
-    waba.send_template.return_value = "wamid.campaign.1"
+    waba.send_template.side_effect = _mock_send
     flow_engine = AsyncMock()
     scheduler = CampaignScheduler(
         repository,
@@ -105,8 +121,9 @@ async def test_campaign_delivery_starts_its_pinned_flow_execution(tmp_path) -> N
             "parameter_mapping": [],
             "throttle_seconds": 0,
         },
-        "run": {"id": 2},
+        "run": {"id": 2, "worker_token": "worker"},
         "template": {
+            "status": "APPROVED",
             "name": "campaign_reply",
             "language": "en_US",
             "buttons": [
@@ -137,21 +154,24 @@ async def test_campaign_delivery_starts_its_pinned_flow_execution(tmp_path) -> N
         parameters=[],
     )
     flow_engine.start_for_delivery.assert_awaited_once_with(3, "wamid.campaign.1")
-    repository.finish_campaign_run.assert_awaited_once_with(1, 2)
+    repository.finish_campaign_run.assert_awaited_once_with(1, 2, "worker")
 
 
 @pytest.mark.asyncio
 async def test_meta_throttle_stops_remaining_campaign_deliveries(tmp_path) -> None:
     repository = AsyncMock()
-    repository.campaign_status.return_value = "running"
     repository.contact_opted_in.return_value = True
     waba = AsyncMock()
-    waba.send_template.side_effect = WABAError("Meta rate limit", code=130429, http_status=429)
+    async def throttled_send(*args, before_send, **kwargs):
+        assert await before_send()
+        raise WABAError("Meta rate limit", code=130429, http_status=429)
+
+    waba.send_template.side_effect = throttled_send
     scheduler = CampaignScheduler(repository, waba, str(tmp_path))
     claimed = {
         "campaign": {"id": 1, "parameter_mapping": [], "throttle_seconds": 0},
-        "run": {"id": 2},
-        "template": {"name": "welcome", "language": "en_US"},
+        "run": {"id": 2, "worker_token": "worker"},
+        "template": {"status": "APPROVED", "name": "welcome", "language": "en_US"},
         "deliveries": [
             {
                 "delivery_id": 3,
@@ -173,22 +193,22 @@ async def test_meta_throttle_stops_remaining_campaign_deliveries(tmp_path) -> No
     waba.send_template.assert_awaited_once()
     error = repository.mark_campaign_delivery.await_args.kwargs["error"]
     assert error.startswith("[meta_throttled]")
-    repository.fail_campaign_run.assert_awaited_once_with(1, 2, error)
+    repository.yield_campaign_run.assert_awaited_once_with(1, 2, "worker")
     repository.finish_campaign_run.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_webhook_throttle_circuit_stops_before_next_send(tmp_path) -> None:
     repository = AsyncMock()
-    repository.campaign_status.return_value = "throttled"
     waba = AsyncMock()
+    waba.send_template.side_effect = WABAError("Cooldown", cooldown_active=True)
     scheduler = CampaignScheduler(repository, waba, str(tmp_path))
 
     await scheduler._deliver(
         {
             "campaign": {"id": 1, "parameter_mapping": [], "throttle_seconds": 0},
-            "run": {"id": 2},
-            "template": {"name": "welcome", "language": "en_US"},
+            "run": {"id": 2, "worker_token": "worker"},
+            "template": {"status": "APPROVED", "name": "welcome", "language": "en_US"},
             "deliveries": [
                 {
                     "delivery_id": 3,
@@ -200,8 +220,9 @@ async def test_webhook_throttle_circuit_stops_before_next_send(tmp_path) -> None
         }
     )
 
-    waba.send_template.assert_not_awaited()
-    repository.fail_campaign_run.assert_awaited_once()
+    repository.reserve_campaign_delivery.assert_not_awaited()
+    repository.mark_campaign_delivery.assert_not_awaited()
+    repository.yield_campaign_run.assert_awaited_once_with(1, 2, "worker")
 
 
 @pytest.mark.asyncio
@@ -209,13 +230,15 @@ async def test_campaign_rejects_flow_when_template_reply_labels_do_not_match(tmp
     repository = AsyncMock()
     repository.get_dm_flow_version.return_value = {"id": 9, "graph": default_graph()}
     waba = AsyncMock()
+    waba.send_template.side_effect = _mock_send
     scheduler = CampaignScheduler(repository, waba, str(tmp_path))
 
     await scheduler._deliver(
         {
             "campaign": {"id": 1, "dm_flow_version_id": 9},
-            "run": {"id": 2},
+            "run": {"id": 2, "worker_token": "worker"},
             "template": {
+            "status": "APPROVED",
                 "name": "campaign_reply",
                 "language": "en_US",
                 "buttons": [
@@ -232,4 +255,5 @@ async def test_campaign_rejects_flow_when_template_reply_labels_do_not_match(tmp
         1,
         2,
         "Template quick replies no longer match the published DM flow",
+        token="worker",
     )

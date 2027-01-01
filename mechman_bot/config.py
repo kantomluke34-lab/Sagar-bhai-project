@@ -28,9 +28,20 @@ class Settings:
     meta_webhook_verify_token: str
     meta_app_secret: str
     meta_app_id: str = ""
+    meta_tech_provider_app_id: str = "1718816729780994"
+    meta_embedded_signup_config_id: str = "2601914820286584"
+    token_encryption_key: str = ""
+    col_hub_webhook_secret: str = ""
+    legacy_cam_bot_enabled: bool = False
+    coexistence_auto_takeover: bool = True
+    meta_business_id: str = "225414978729415"
+    meta_billing_account_id: str = "2144140042868611"
     dashboard_auth_enabled: bool = True
+    enable_api_docs: bool = False
     notification_poll_seconds: int = 30
     campaign_poll_seconds: int = 10
+    billing_poll_seconds: int = 21600
+    trusted_proxy_ips: str = "127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
     media_root: str = "/app/media"
     max_media_bytes: int = 100 * 1024 * 1024
     log_format: str = "json"
@@ -39,6 +50,7 @@ class Settings:
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     )
+    campaign_rolling_recipient_limit: int = 0
 
     @classmethod
     def from_environment(cls) -> Settings:
@@ -61,7 +73,19 @@ class Settings:
             meta_access_token=os.environ.get(
                 "WHATSAPP_ACCESS_TOKEN", os.environ.get("META_ACCESS_TOKEN", "")
             ),
-            meta_app_id=os.environ.get("META_APP_ID") or "2545072705904292",
+            meta_app_id=os.environ.get("META_APP_ID") or "1718816729780994",
+            meta_tech_provider_app_id=os.environ.get("META_TECH_PROVIDER_APP_ID")
+            or os.environ.get("META_APP_ID")
+            or "1718816729780994",
+            meta_embedded_signup_config_id=os.environ.get(
+                "META_EMBEDDED_SIGNUP_CONFIG_ID", "2601914820286584"
+            ),
+            token_encryption_key=os.environ.get("TOKEN_ENCRYPTION_KEY", ""),
+            col_hub_webhook_secret=os.environ.get("COL_HUB_WEBHOOK_SECRET", ""),
+            legacy_cam_bot_enabled=_truthy("LEGACY_CAM_BOT_ENABLED", "false"),
+            coexistence_auto_takeover=_truthy("COEXISTENCE_AUTO_TAKEOVER_ON_MOBILE_ECHO", "true"),
+            meta_business_id=os.environ.get("META_BUSINESS_ID", "225414978729415"),
+            meta_billing_account_id=os.environ.get("META_BILLING_ACCOUNT_ID", "2144140042868611"),
             meta_phone_number_id=os.environ.get("META_PHONE_NUMBER_ID", "1395187090344267"),
             meta_waba_id=os.environ.get("META_WABA_ID", "29459993996925480"),
             meta_api_version=os.environ.get("META_API_VERSION", "v26.0"),
@@ -71,10 +95,18 @@ class Settings:
             ),
             meta_app_secret=os.environ.get("META_APP_SECRET", ""),
             dashboard_auth_enabled=_truthy("DASHBOARD_AUTH_ENABLED", "true"),
+            enable_api_docs=_truthy("ENABLE_API_DOCS", "false"),
             notification_poll_seconds=max(
                 10, int(os.environ.get("NOTIFICATION_POLL_SECONDS", "30"))
             ),
             campaign_poll_seconds=max(5, int(os.environ.get("CAMPAIGN_POLL_SECONDS", "10"))),
+            billing_poll_seconds=max(
+                300, int(os.environ.get("BILLING_POLL_SECONDS", "21600"))
+            ),
+            trusted_proxy_ips=os.environ.get(
+                "TRUSTED_PROXY_IPS", "127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+            ),
+            campaign_rolling_recipient_limit=int(os.environ.get("CAMPAIGN_ROLLING_RECIPIENT_LIMIT", "0")),
             media_root=os.environ.get("MEDIA_ROOT", "/app/media"),
             max_media_bytes=max(
                 1024 * 1024, int(os.environ.get("MAX_MEDIA_BYTES", str(100 * 1024 * 1024)))
@@ -92,6 +124,10 @@ class Settings:
         )
 
     @property
+    def effective_encryption_key(self) -> str:
+        return self.token_encryption_key or self.jwt_secret
+
+    @property
     def waba_configured(self) -> bool:
         return bool(self.meta_access_token and self.meta_phone_number_id)
 
@@ -104,10 +140,12 @@ class Settings:
             raise ValueError("ADMIN_PASSWORD must be at least 10 characters")
         if not self.dashboard_auth_enabled:
             raise ValueError("DASHBOARD_AUTH_ENABLED must remain enabled for the web service")
-        if self.waba_configured and not self.meta_app_secret:
+        if self.waba_configured and not (self.meta_app_secret or self.col_hub_webhook_secret):
             raise ValueError("META_APP_SECRET is required when WhatsApp Cloud API is configured")
         if self.meeting_duration_minutes not in {30, 45, 60, 90, 120}:
             raise ValueError("MEETING_DURATION_MINUTES must be 30, 45, 60, 90, or 120")
+        if self.campaign_rolling_recipient_limit < 0:
+            raise ValueError("CAMPAIGN_ROLLING_RECIPIENT_LIMIT must be zero or greater")
         if any(not origin.startswith(("http://", "https://")) for origin in self.cors_origins):
             raise ValueError("CORS_ORIGINS must contain comma-separated HTTP(S) origins")
         if self.log_format not in {"json", "text"}:

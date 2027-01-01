@@ -140,6 +140,25 @@ async def _claim_same_inbound_concurrently(
     )
 
 
+async def _recover_interrupted_dm_flow(database, repository, execution_id: int):
+    await repository.set_dm_flow_execution_state(
+        execution_id, current_node_id="reply", status="running"
+    )
+    await repository.fail_stalled_dm_flow_executions()
+    active = await repository.get_dm_flow_execution(execution_id)
+    async with database.session_factory() as session:
+        execution = await session.get(DMFlowExecution, execution_id)
+        execution.wake_at = datetime.now(UTC) - timedelta(seconds=1)
+        await session.commit()
+    await asyncio.gather(
+        repository.fail_stalled_dm_flow_executions(),
+        repository.fail_stalled_dm_flow_executions(),
+    )
+    recovered = await repository.get_dm_flow_execution(execution_id)
+    events = await repository.dm_flow_execution_events(execution_id)
+    return active, recovered, events
+
+
 @pytest.mark.skipif(not DATABASE_URL, reason="TEST_DATABASE_URL is not configured")
 def test_dm_flow_api_lifecycle_and_version_conflicts(tmp_path) -> None:
     settings = Settings(
@@ -391,6 +410,17 @@ def test_dm_flow_security_and_concurrency_guards(tmp_path) -> None:
             )
         )
         assert cross_phone_claim is None
+
+        active, recovered, events = client.portal.call(
+            partial(_recover_interrupted_dm_flow, database, repository, execution_id)
+        )
+        assert active["status"] == "running"
+        assert recovered["status"] == "failed"
+        assert recovered["wake_at"] is None
+        assert "Check WhatsApp" in recovered["error"]
+        interruptions = [event for event in events if event["event_type"] == "execution_interrupted"]
+        assert len(interruptions) == 1
+        assert interruptions[0]["details"]["delivery_requires_review"]
 
         def bad_login(_: int):
             return client.post(

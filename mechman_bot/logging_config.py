@@ -76,3 +76,5 @@ def configure_logging(level: str = "INFO", log_format: str = "json") -> None:
     access.handlers.clear()
     access.propagate = False
     access.disabled = True
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)

@@ -8,7 +8,14 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from .dm_flows import choice_for_reply, edge_target, graph_indexes, render_flow_text
+from .dm_flows import (
+    HUMAN_ESCAPE_KEYWORDS,
+    choice_for_reply,
+    edge_target,
+    graph_indexes,
+    normalize_reply,
+    render_flow_text,
+)
 from .repository import CRMRepository
 from .waba import WABAClient, WABAError
 
@@ -25,7 +32,7 @@ class DMFlowEngine:
         self, delivery_id: int, root_wa_message_id: str
     ) -> dict[str, Any] | None:
         execution = await self.repository.create_dm_flow_execution(
-            delivery_id, root_wa_message_id
+            delivery_id, root_wa_message_id, creator_only=True
         )
         if not execution:
             return None
@@ -47,6 +54,7 @@ class DMFlowEngine:
         text: str,
         payload: str | None,
         context_message_id: str | None,
+        is_first_inbound: bool = False,
     ) -> bool:
         execution_id = None
         if payload:
@@ -62,13 +70,92 @@ class DMFlowEngine:
             text=text,
             payload=payload,
         )
-        if not execution:
+        if execution:
+            try:
+                await self._advance(execution, inbound={"text": text, "payload": payload})
+            except Exception as exc:
+                await self._fail(execution, exc)
+            return True
+
+        if not hasattr(self.repository, "find_matching_inbound_flow"):
+            return False
+        matched = await self.repository.find_matching_inbound_flow(
+            phone,
+            conversation_id,
+            text,
+            is_first_inbound=is_first_inbound,
+        )
+        if not matched or not hasattr(self.repository, "create_triggered_dm_flow_execution"):
+            return False
+        created = await self.repository.create_triggered_dm_flow_execution(
+            flow_version_id=int(matched["version"]["id"]),
+            phone=phone,
+            conversation_id=conversation_id,
+            trigger_source=str(matched["flow"]["trigger_type"]),
+            root_wa_message_id=message_id,
+            initial_variables={
+                "trigger_text": text,
+                "matched_keyword": matched.get("matched_keyword") or "",
+            },
+        )
+        if not created:
+            return False
+        bundle = (
+            created
+            if created.get("graph")
+            else await self.repository.get_dm_flow_execution(created["id"])
+        )
+        if not bundle:
             return False
         try:
-            await self._advance(execution, inbound={"text": text, "payload": payload})
+            await self._advance(bundle)
         except Exception as exc:
-            await self._fail(execution, exc)
+            await self._fail(bundle, exc)
         return True
+
+    async def start_manual_flow(
+        self,
+        flow_id: int,
+        conversation_id: int,
+        *,
+        actor: str = "admin",
+    ) -> dict[str, Any]:
+        flow = await self.repository.get_dm_flow(flow_id)
+        if not flow:
+            raise ValueError("DM flow not found")
+        if flow.get("archived"):
+            raise ValueError("Archived flows cannot be started")
+        published_version = flow.get("published_version")
+        if not published_version:
+            raise ValueError("Publish this flow before starting it manually")
+        conversation = await self.repository.get_conversation(conversation_id)
+        if not conversation:
+            raise ValueError("Conversation not found")
+        if conversation.get("is_taken_over") and hasattr(self.repository, "set_takeover"):
+            await self.repository.set_takeover(conversation_id, False)
+        execution = await self.repository.create_triggered_dm_flow_execution(
+            flow_version_id=int(published_version["id"]),
+            phone=str(conversation["phone"]),
+            conversation_id=conversation_id,
+            trigger_source="manual",
+            initial_variables={"triggered_by": actor},
+            actor=actor,
+        )
+        if not execution:
+            raise ValueError("Could not start DM flow execution")
+        bundle = (
+            execution
+            if execution.get("graph")
+            else await self.repository.get_dm_flow_execution(execution["id"])
+        )
+        if not bundle:
+            raise ValueError("DM flow execution could not be loaded")
+        try:
+            updated = await self._advance(bundle)
+        except Exception as exc:
+            await self._fail(bundle, exc)
+            updated = await self.repository.get_dm_flow_execution(bundle["id"])
+        return updated or await self.repository.get_dm_flow_execution(bundle["id"]) or bundle
 
     async def resume_due(self, execution: dict[str, Any]) -> None:
         try:
@@ -115,26 +202,66 @@ class DMFlowEngine:
                 raise ValueError("Execution references a missing flow node")
             target: str | None
             if node["type"] in {"reply_router", "send_buttons"}:
-                choice = choice_for_reply(
-                    node, str(inbound.get("text") or ""), inbound.get("payload")
-                )
+                reply_text = str(inbound.get("text") or "")
+                choice = choice_for_reply(node, reply_text, inbound.get("payload"))
+                if not choice and normalize_reply(reply_text) in HUMAN_ESCAPE_KEYWORDS:
+                    conversation = await self._conversation(execution)
+                    await self.repository.set_takeover(conversation["id"], True)
+                    return await self.repository.set_dm_flow_execution_state(
+                        execution["id"],
+                        status="handed_off",
+                        variables=variables,
+                        event_type="human_escape_hatch",
+                        details={"text": reply_text[:200]},
+                    )
                 target = edge_target(outgoing[node_id], choice) if choice else None
                 if not target:
-                    target = edge_target(outgoing[node_id], "fallback")
+                    retry_prompt = str((node.get("config") or {}).get("retry_prompt") or "").strip()
+                    max_retries = int((node.get("config") or {}).get("max_retries") or 2)
+                    retry_key = f"_retries:{node_id}"
+                    retries_used = int(variables.get(retry_key) or 0)
+                    fallback_target = edge_target(outgoing[node_id], "fallback")
+                    if retry_prompt and retries_used < max_retries:
+                        variables[retry_key] = retries_used + 1
+                        rendered_retry = render_flow_text(retry_prompt, variables).strip()
+                        if rendered_retry:
+                            await self._send_text(execution, rendered_retry, node_config={})
+                        await self.repository.set_dm_flow_execution_state(
+                            execution["id"],
+                            current_node_id=node_id,
+                            status="waiting_reply",
+                            variables=variables,
+                            wake_at=(
+                                datetime.now(UTC) + timedelta(minutes=int(node["config"]["timeout_minutes"]))
+                                if (node.get("config") or {}).get("timeout_minutes")
+                                else None
+                            ),
+                            event_type="reply_reprompted",
+                            details={"text": reply_text[:200], "attempt": retries_used + 1},
+                        )
+                        return await self.repository.get_dm_flow_execution(execution["id"])
+                    target = fallback_target
                 if not target:
                     await self._wait_for_reply(execution["id"], node)
                     await self.repository.add_dm_flow_execution_event(
                         execution["id"],
                         "reply_unmatched",
                         node_id=node_id,
-                        details={"text": inbound.get("text") or ""},
+                        details={"text": reply_text[:200]},
                     )
                     return await self.repository.get_dm_flow_execution(execution["id"])
-                variables["last_reply"] = inbound.get("text") or ""
+                variables["last_reply"] = reply_text
                 variables["last_reply_choice"] = choice or "fallback"
+                save_as = str((node.get("config") or {}).get("save_as") or "").strip()
+                if save_as:
+                    variables[save_as] = choice or reply_text
             elif node["type"] == "wait_reply":
+                reply_text = str(inbound.get("text") or "")
                 target = edge_target(outgoing[node_id], "reply")
-                variables["last_reply"] = inbound.get("text") or ""
+                variables["last_reply"] = reply_text
+                save_as = str((node.get("config") or {}).get("save_as") or "").strip()
+                if save_as:
+                    variables[save_as] = reply_text
             else:
                 raise ValueError("Execution was not waiting on a reply node")
             if not target:
@@ -172,6 +299,7 @@ class DMFlowEngine:
             )
 
         for _ in range(100):
+            execution["current_node_id"] = node_id
             node = nodes.get(node_id)
             if not node:
                 raise ValueError(f"Flow node {node_id} no longer exists")
@@ -185,12 +313,17 @@ class DMFlowEngine:
                 return await self.repository.get_dm_flow_execution(execution["id"])
             elif node_type == "send_text":
                 message = render_flow_text(str(config["text"]), variables).strip()
-                await self._send_text(execution, message)
+                await self._send_text(execution, message, node_config=config, variables=variables)
+                node_id = self._required_target(edges)
+            elif node_type == "send_template":
+                await self._send_template_node(execution, config, variables)
                 node_id = self._required_target(edges)
             elif node_type == "send_buttons":
                 message = render_flow_text(str(config["text"]), variables).strip()
                 choices = list(config.get("choices") or [])
-                await self._send_buttons(execution, message, choices)
+                await self._send_buttons(
+                    execution, message, choices, node_config=config, variables=variables
+                )
                 await self._wait_for_reply(execution["id"], node)
                 return await self.repository.get_dm_flow_execution(execution["id"])
             elif node_type == "condition":
@@ -212,10 +345,12 @@ class DMFlowEngine:
                 )
             elif node_type == "update_contact":
                 value = render_flow_text(str(config["value"]), variables).strip()
+                field_name = str(config["field"])
+                append_mode = bool(config.get("append", field_name == "notes"))
                 await self.repository.update_contact_from_flow(
-                    execution["phone"], str(config["field"]), value
+                    execution["phone"], field_name, value, append=append_mode
                 )
-                variables[str(config["field"])] = value
+                variables[field_name] = value
                 node_id = self._required_target(edges)
             elif node_type == "handoff":
                 conversation = await self._conversation(execution)
@@ -259,12 +394,108 @@ class DMFlowEngine:
             details={"wake_at": wake_at.isoformat() if wake_at else None},
         )
 
-    async def _send_text(self, execution: dict[str, Any], message: str) -> None:
+    async def _send_template_by_id(
+        self,
+        execution: dict[str, Any],
+        template_id: int,
+        raw_parameters: list[str],
+        variables: dict[str, Any],
+        *,
+        is_fallback: bool = False,
+    ) -> None:
+        conversation = await self._conversation(execution)
+        template = await self.repository.get_template(int(template_id))
+        if not template or str(template.get("status", "")).upper() != "APPROVED":
+            raise ValueError("Selected DM flow template is not approved in Meta")
+        category = str(template.get("category") or "UTILITY").upper()
+        if category == "MARKETING":
+            contact_id = conversation.get("contact_id")
+            if not await self.repository.contact_opted_in(contact_id, execution["phone"]):
+                raise ValueError("Contact has not opted in to marketing templates")
+        rendered_params = [render_flow_text(str(item), variables).strip() for item in raw_parameters]
+        required = max(
+            [int(val) for val in re.findall(r"\{\{(\d+)\}\}", str(template.get("body") or ""))],
+            default=0,
+        )
+        if len(rendered_params) != required or any(not val for val in rendered_params):
+            raise ValueError(f"Template {template['name']} requires {required} non-empty parameter(s)")
+        body = str(template["body"])
+        for idx, value in enumerate(rendered_params, 1):
+            body = body.replace(f"{{{{{idx}}}}}", value)
+        wa_id = await self.waba.send_template(
+            execution["phone"],
+            template["name"],
+            template["language"],
+            rendered_params,
+            template_category=category,
+            business_initiated=True,
+        )
+        if not wa_id:
+            raise WABAError("Meta accepted the request without returning a message ID")
+        await self.repository.add_message(
+            conversation["id"],
+            direction="outbound",
+            body=body,
+            sender="dm_flow",
+            wa_message_id=wa_id,
+            message_type="template",
+            status="accepted",
+            metadata={
+                "dm_flow_execution_id": execution["id"],
+                "template_name": template["name"],
+                "template_fallback": is_fallback,
+            },
+        )
+        if hasattr(self.repository, "record_outbound_billing_event"):
+            await self.repository.record_outbound_billing_event(
+                wa_id,
+                source="dm_flow",
+                category=category.lower(),
+                status="accepted",
+            )
+        await self.repository.add_dm_flow_execution_event(
+            execution["id"],
+            "template_fallback_sent" if is_fallback else "template_sent",
+            node_id=str(execution.get("current_node_id") or ""),
+            details={"wa_message_id": wa_id, "template": template["name"]},
+        )
+
+    async def _send_template_node(
+        self, execution: dict[str, Any], config: dict[str, Any], variables: dict[str, Any]
+    ) -> None:
+        await self._send_template_by_id(
+            execution,
+            int(config["template_id"]),
+            list(config.get("parameters") or []),
+            variables,
+            is_fallback=False,
+        )
+
+    async def _send_text(
+        self,
+        execution: dict[str, Any],
+        message: str,
+        *,
+        node_config: dict[str, Any] | None = None,
+        variables: dict[str, Any] | None = None,
+    ) -> None:
         if not message:
             raise ValueError("Rendered flow message is empty")
         conversation = await self._conversation(execution)
         if not await self.repository.within_service_window(conversation["id"]):
-            raise ValueError("The WhatsApp service window is closed for this flow message")
+            fallback_id = (node_config or {}).get("fallback_template_id")
+            if fallback_id:
+                await self._send_template_by_id(
+                    execution,
+                    int(fallback_id),
+                    list((node_config or {}).get("fallback_parameters") or []),
+                    variables or dict(execution.get("variables") or {}),
+                    is_fallback=True,
+                )
+                return
+            raise ValueError(
+                "The 24-hour WhatsApp service window is closed. Add an approved fallback template to this step or use a Send Template node."
+            )
         wa_id = await self.waba.send_text(execution["phone"], message)
         if not wa_id:
             raise WABAError("Meta accepted the request without returning a message ID")
@@ -278,15 +509,43 @@ class DMFlowEngine:
             status="accepted",
             metadata={"dm_flow_execution_id": execution["id"]},
         )
+        if hasattr(self.repository, "record_outbound_billing_event"):
+            await self.repository.record_outbound_billing_event(
+                wa_id, source="dm_flow", category="service", billable=False, status="accepted"
+            )
+        await self.repository.add_dm_flow_execution_event(
+            execution["id"],
+            "message_sent",
+            node_id=str(execution.get("current_node_id") or ""),
+            details={"wa_message_id": wa_id},
+        )
 
     async def _send_buttons(
-        self, execution: dict[str, Any], message: str, choices: list[dict[str, Any]]
+        self,
+        execution: dict[str, Any],
+        message: str,
+        choices: list[dict[str, Any]],
+        *,
+        node_config: dict[str, Any] | None = None,
+        variables: dict[str, Any] | None = None,
     ) -> None:
         if not message:
             raise ValueError("Rendered flow button message is empty")
         conversation = await self._conversation(execution)
         if not await self.repository.within_service_window(conversation["id"]):
-            raise ValueError("The WhatsApp service window is closed for this button message")
+            fallback_id = (node_config or {}).get("fallback_template_id")
+            if fallback_id:
+                await self._send_template_by_id(
+                    execution,
+                    int(fallback_id),
+                    list((node_config or {}).get("fallback_parameters") or []),
+                    variables or dict(execution.get("variables") or {}),
+                    is_fallback=True,
+                )
+                return
+            raise ValueError(
+                "The 24-hour WhatsApp service window is closed. Add an approved fallback template to this button step."
+            )
         buttons = [
             {
                 "title": str(choice["label"]),
@@ -306,6 +565,16 @@ class DMFlowEngine:
             message_type="interactive",
             status="accepted",
             metadata={"dm_flow_execution_id": execution["id"], "buttons": buttons},
+        )
+        if hasattr(self.repository, "record_outbound_billing_event"):
+            await self.repository.record_outbound_billing_event(
+                wa_id, source="dm_flow", category="service", billable=False, status="accepted"
+            )
+        await self.repository.add_dm_flow_execution_event(
+            execution["id"],
+            "buttons_sent",
+            node_id=str(execution.get("current_node_id") or ""),
+            details={"wa_message_id": wa_id, "button_count": len(buttons)},
         )
 
     async def _conversation(self, execution: dict[str, Any]) -> dict[str, Any]:
@@ -383,6 +652,7 @@ class DMFlowScheduler:
     async def _run(self) -> None:
         while not self._stopping.is_set():
             try:
+                await self.repository.fail_stalled_dm_flow_executions()
                 missing = await self.repository.next_missing_dm_flow_execution()
                 if missing:
                     await self.engine.start_for_delivery(

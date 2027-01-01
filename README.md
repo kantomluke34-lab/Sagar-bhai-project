@@ -14,7 +14,7 @@ This repository is independent from Innovative Hair Studio. It contains no IHS b
 - Free-form admin replies only inside Meta's 24-hour customer-service window.
 - Approved-template sending outside the service window.
 - Local draft, submission, status sync, and safe versioning for Meta templates.
-- WABA campaign workspace with CSV/XLS/XLSX imports, pasted numbers, CRM lists/segments, column mapping, personalization previews, fixed recipient snapshots, and recorded opt-in evidence.
+- WABA campaign workspace with CSV/XLS/XLSX imports, pasted numbers, saved CRM audiences, column mapping, personalization previews, fixed recipient snapshots, and recorded opt-in evidence.
 - Immediate, once, daily, and weekly approved-template sends with text or media headers, configurable throttling, pause/resume/cancel, failed-recipient retry, per-run history, and webhook-driven sent/delivered/read status.
 - Durable campaign media on a dedicated Docker volume and exportable per-recipient delivery logs.
 - Contact and sales-meeting CRM with stage, status, assignment, notes, and audit history.
@@ -112,10 +112,17 @@ The application creates the initial schema and administrator on first startup. C
 ## WABA campaign behavior
 
 - Business-initiated campaigns require an approved Meta template and recorded recipient opt-in.
-- Recipients can come from a CSV/XLS/XLSX import, pasted international numbers, or an opted-in CRM list/segment.
+- Recipients can come from a CSV/XLS/XLSX import, pasted international numbers, or a saved, opted-in CRM audience.
+- Campaigns release their run after each batch of 50 and continue automatically. The default gap between campaign messages is 10 seconds.
 - The audience is copied into an immutable snapshot when the campaign is created. Recurring runs reuse that snapshot for predictable auditing.
+- `CAMPAIGN_ROLLING_RECIPIENT_LIMIT` optionally caps distinct recipients attempted by this app’s campaigns per sender over a rolling 24 hours. The default is `0` (cap disabled). The app tracks attempts from the time this version runs, including failures and uncertain outcomes. Regular inbox, bot, and meeting reminder messages are outside this guard. Campaigns wait for capacity when the cap is reached. Meta applies its own portfolio-wide delivery limit using its service-window rules. [Meta messaging limits](https://developers.facebook.com/documentation/business-messaging/whatsapp/messaging-limits)
 - WhatsApp address-book discovery, linked-device QR login, and WhatsApp group sending are intentionally replaced by CRM contacts and lists because they are not official WABA capabilities.
 - Images, videos, and documents are supported through approved media-header templates. Files remain in the `campaign_media` Docker volume for recurring sends.
+
+## WhatsApp reply recovery
+
+- The webhook saves new inbound messages and pending replies together. Workers process one reply at a time per conversation and pick up pending replies after a restart.
+- If a worker stops after claiming a reply, the inbox flags it for review after five minutes. Check WhatsApp before replying manually to avoid repeating a send. DM flows interrupted mid-step also require review.
 
 ## Validation
 

@@ -155,3 +155,35 @@ test('reply choices hide routing keys and preserve comma-separated replies', asy
   expect(savedGraph.edges.find((edge) => edge.id === 'reply_yes').source_handle).toBe('yes')
   expect(reply.config.timeout_minutes).toBeUndefined()
 })
+
+test('DM flow dry-run simulator runs replies and save_as capture without live sends', async () => {
+  const user = userEvent.setup()
+  api.post.mockImplementation((url, payload) => {
+    if (url === '/api/dm-flows/simulate') {
+      const done = (payload.replies || []).includes('Yes')
+      return Promise.resolve({
+        data: {
+          status: done ? 'completed' : 'waiting_reply',
+          current_node_id: done ? 'yes_end' : 'reply',
+          variables: done ? { name: 'Asha Patel', last_reply_choice: 'yes' } : { name: 'Asha Patel' },
+          steps: done
+            ? [{ node_id: 'reply', type: 'customer_reply', text: 'Yes', branch: 'yes' }, { node_id: 'yes_end', type: 'end', summary: 'Flow completed' }]
+            : [{ node_id: 'reply', type: 'waiting_reply', summary: 'Waiting for customer reply' }],
+        },
+      })
+    }
+    return Promise.resolve({ data: {} })
+  })
+  render(<DmFlows />)
+
+  await user.click(await screen.findByRole('button', { name: 'New DM Flow' }))
+  await user.click(screen.getByRole('button', { name: /Test flow/i }))
+  expect(await screen.findByText('Test DM flow')).toBeVisible()
+  await user.type(screen.getByLabelText('Simulated customer reply'), 'Yes')
+  await user.click(screen.getByRole('button', { name: /Send reply/i }))
+
+  expect(api.post).toHaveBeenCalledWith('/api/dm-flows/simulate', expect.objectContaining({
+    replies: ['Yes'],
+  }))
+  expect(await screen.findByText('Flow completed')).toBeVisible()
+})

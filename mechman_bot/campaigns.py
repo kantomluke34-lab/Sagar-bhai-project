@@ -6,17 +6,21 @@ import asyncio
 import csv
 import io
 import logging
-import mimetypes
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 from typing import Any
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile
 
 from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
 from xlrd import open_workbook
+from xlrd.biffh import XLRDError
 
 from .dm_flows import campaign_entry_choices, normalize_reply
 from .repository import CRMRepository
-from .waba import CAMPAIGN_MIN_SEND_DELAY, CAMPAIGN_RETRY_SEND_DELAY, WABAClient, WABAError
+from .waba import CAMPAIGN_MIN_SEND_DELAY, WABAClient, WABAError
 
 LOGGER = logging.getLogger(__name__)
 PHONE_HINTS = {"phone", "mobile", "number", "whatsapp", "contact", "cell", "tel", "mob"}
@@ -53,6 +57,13 @@ def _stringify(value: Any) -> str:
 
 
 def parse_recipient_file(filename: str, content: bytes) -> dict[str, Any]:
+    try:
+        return _parse_recipient_file(filename, content)
+    except (BadZipFile, InvalidFileException, XLRDError, ParseError, IndexError, KeyError, csv.Error) as exc:
+        raise ValueError("This spreadsheet could not be read. Save a fresh copy and try again.") from exc
+
+
+def _parse_recipient_file(filename: str, content: bytes) -> dict[str, Any]:
     suffix = Path(filename).suffix.lower()
     if suffix == ".csv":
         text = content.decode("utf-8-sig", errors="replace")
@@ -60,19 +71,20 @@ def parse_recipient_file(filename: str, content: bytes) -> dict[str, Any]:
         columns = [str(column or "").strip() for column in (reader.fieldnames or [])]
         rows = [
             {str(key or "").strip(): _stringify(value) for key, value in row.items()}
-            for row in reader
+            for row in islice(reader, MAX_IMPORT_ROWS + 1)
         ]
     elif suffix in {".xlsx", ".xlsm"}:
         workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
-        sheet = workbook.active
-        iterator = sheet.iter_rows(values_only=True)
-        header = next(iterator, ())
-        columns = [_stringify(value) or f"column_{index + 1}" for index, value in enumerate(header)]
-        rows = [
-            {columns[index]: _stringify(value) for index, value in enumerate(values)}
-            for values in iterator
-        ]
-        workbook.close()
+        try:
+            iterator = workbook.active.iter_rows(values_only=True)
+            header = next(iterator, ())
+            columns = [_stringify(value) or f"column_{index + 1}" for index, value in enumerate(header)]
+            rows = [
+                {column: _stringify(value) for column, value in zip(columns, values, strict=False)}
+                for values in islice(iterator, MAX_IMPORT_ROWS + 1)
+            ]
+        finally:
+            workbook.close()
     elif suffix == ".xls":
         workbook = open_workbook(file_contents=content)
         sheet = workbook.sheet_by_index(0)
@@ -87,7 +99,7 @@ def parse_recipient_file(filename: str, content: bytes) -> dict[str, Any]:
                 columns[index]: _stringify(sheet.cell_value(row_index, index))
                 for index in range(sheet.ncols)
             }
-            for row_index in range(1, sheet.nrows)
+            for row_index in range(1, min(sheet.nrows, MAX_IMPORT_ROWS + 2))
         ]
     else:
         raise ValueError("Upload a CSV, XLS, or XLSX file")
@@ -135,7 +147,6 @@ class CampaignScheduler:
         self.media_root = Path(media_root)
         self.poll_seconds = max(5, poll_seconds)
         self.dm_flow_engine = dm_flow_engine
-        self._next_send_at = 0.0
         self._task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
 
@@ -166,11 +177,11 @@ class CampaignScheduler:
             except asyncio.CancelledError:
                 if claimed:
                     await asyncio.shield(
-                        self.repository.fail_campaign_run(
+                        self.repository.yield_campaign_run(
                             claimed["campaign"]["id"],
                             claimed["run"]["id"],
-                            "Campaign interrupted. Check delivery results before retrying.",
-                            pending_status="uncertain",
+                            claimed["run"]["worker_token"],
+                            interrupted=True,
                         )
                     )
                 raise
@@ -179,11 +190,11 @@ class CampaignScheduler:
                     "campaign_worker_failed", extra={"event": "campaign_worker_failed"}
                 )
                 if claimed:
-                    await self.repository.fail_campaign_run(
+                    await self.repository.yield_campaign_run(
                         claimed["campaign"]["id"],
                         claimed["run"]["id"],
-                        "Campaign interrupted. Check delivery results before retrying.",
-                        pending_status="uncertain",
+                        claimed["run"]["worker_token"],
+                        interrupted=True,
                     )
             try:
                 await asyncio.wait_for(self._stopping.wait(), timeout=self.poll_seconds)
@@ -193,23 +204,29 @@ class CampaignScheduler:
     async def _deliver(self, claimed: dict[str, Any]) -> None:
         campaign = claimed["campaign"]
         run = claimed["run"]
+        token = run["worker_token"]
         source_run_id = campaign.get("retry_of_run_id")
-        minimum_delay = CAMPAIGN_RETRY_SEND_DELAY if source_run_id else CAMPAIGN_MIN_SEND_DELAY
-        send_delay = max(minimum_delay, float(campaign.get("throttle_seconds") or 0))
+        send_delay = max(CAMPAIGN_MIN_SEND_DELAY, float(campaign.get("throttle_seconds") or 0))
         if campaign.get("source_type") == "retry" and not source_run_id:
             await self.repository.fail_campaign_run(
                 campaign["id"], run["id"], "Retry history is unavailable. Verify delivery before sending again.",
-                pending_status="uncertain",
+                token=token,
             )
             return
         template = claimed["template"]
+        if str(template.get("status", "")).upper() != "APPROVED":
+            await self.repository.fail_campaign_run(
+                campaign["id"], run["id"], "Choose an approved Meta template before sending.",
+                token=token,
+            )
+            return
         asset = claimed.get("asset")
         quick_reply_payloads: list[str] | None = None
         if campaign.get("dm_flow_version_id"):
             version = await self.repository.get_dm_flow_version(int(campaign["dm_flow_version_id"]))
             if not version:
                 await self.repository.fail_campaign_run(
-                    campaign["id"], run["id"], "Published DM flow version is unavailable"
+                    campaign["id"], run["id"], "Published DM flow version is unavailable", token=token
                 )
                 return
             choices = campaign_entry_choices(version["graph"])
@@ -229,6 +246,7 @@ class CampaignScheduler:
                         campaign["id"],
                         run["id"],
                         "Template quick replies no longer match the published DM flow",
+                        token=token,
                     )
                     return
                 quick_reply_payloads = [f"dmf:{choice['key']}" for choice in choices]
@@ -236,50 +254,38 @@ class CampaignScheduler:
         if template.get("header_format") in {"IMAGE", "VIDEO", "DOCUMENT"}:
             if not asset:
                 await self.repository.fail_campaign_run(
-                    campaign["id"], run["id"], "Approved media template requires an uploaded file"
+                    campaign["id"], run["id"], "Approved media template requires an uploaded file",
+                    token=token,
                 )
                 return
             # Media IDs are not permanent. Re-upload from the durable source
             # file for every run so weekly recurring campaigns cannot age out.
             path = self.media_root / asset["storage_name"]
-            media_id = await self.waba.upload_media(path, asset["mime_type"])
-            await self.repository.set_asset_meta_id(asset["id"], media_id)
-
-        loop = asyncio.get_running_loop()
-        for delivery in claimed["deliveries"]:
-            remaining = self._next_send_at - loop.time()
-            if remaining > 0:
-                await asyncio.sleep(remaining)
-            state = await self.repository.campaign_status(campaign["id"])
-            if state in {"paused", "cancelled"}:
-                await self.repository.interrupt_campaign_run(campaign["id"], run["id"], state)
-                return
-            if state == "throttled":
+            try:
+                media_id = await self.waba.upload_media(path, asset["mime_type"])
+            except (WABAError, OSError):
                 await self.repository.fail_campaign_run(
-                    campaign["id"],
-                    run["id"],
-                    "[meta_throttled] Meta temporarily limited this sender. The retry will wait for the cooldown.",
+                    campaign["id"], run["id"], "Could not upload the campaign media", token=token
                 )
                 return
-            if state != "running":
-                return
+            await self.repository.set_asset_meta_id(asset["id"], media_id)
+
+        for delivery in claimed["deliveries"]:
+            if not await self.repository.renew_campaign_lease(campaign["id"], run["id"], token):
+                break
             send_started = False
+
+            async def reserve_send(delivery: dict[str, Any] = delivery) -> bool:
+                nonlocal send_started
+                send_started = await self.repository.reserve_campaign_delivery(
+                    campaign["id"], run["id"], token, delivery["delivery_id"], delivery["phone"]
+                )
+                return send_started
+
             try:
-                if not await self.repository.contact_opted_in(
-                    delivery.get("contact_id"), delivery["phone"]
-                ):
-                    await self.repository.mark_campaign_delivery(
-                        delivery["delivery_id"], "failed", error="Contact is no longer opted in"
-                    )
-                    continue
                 parameters = render_parameters(
                     campaign.get("parameter_mapping", []), delivery["variables"]
                 )
-                if source_run_id and not await self.repository.reserve_campaign_retry(
-                    source_run_id, delivery["delivery_id"], delivery["phone"]
-                ):
-                    continue
-                send_started = True
                 wa_id = await self.waba.send_template(
                     delivery["phone"],
                     template["name"],
@@ -290,12 +296,25 @@ class CampaignScheduler:
                     header_filename=asset.get("original_name") if asset else None,
                     quick_reply_payloads=quick_reply_payloads,
                     callback_data=f"campaign-delivery:{delivery['delivery_id']}",
+                    campaign_delay=send_delay,
+                    before_send=reserve_send,
+                    template_category=str(template.get("category") or "MARKETING"),
+                    business_initiated=True,
                 )
+                if wa_id is None:
+                    continue
                 if not wa_id:
                     raise ValueError("Meta returned no message ID; verify delivery before retrying")
                 await self.repository.mark_campaign_delivery(
                     delivery["delivery_id"], "accepted", wa_message_id=wa_id, parameters=parameters
                 )
+                if hasattr(self.repository, "record_outbound_billing_event"):
+                    await self.repository.record_outbound_billing_event(
+                        wa_id,
+                        source="campaign",
+                        category=str(template.get("category") or "marketing"),
+                        status="accepted",
+                    )
                 if self.dm_flow_engine and campaign.get("dm_flow_version_id"):
                     try:
                         await self.dm_flow_engine.start_for_delivery(delivery["delivery_id"], wa_id)
@@ -309,19 +328,27 @@ class CampaignScheduler:
                             },
                         )
             except WABAError as exc:
+                if exc.pacing_active or (not send_started and (exc.cooldown_active or exc.code == 131056)):
+                    if not exc.cooldown_active:
+                        await self.repository.yield_campaign_run(
+                            campaign["id"], run["id"], token,
+                            retry_after=max(self.poll_seconds, exc.retry_after),
+                            interrupted=exc.pacing_active,
+                        )
+                    else:
+                        await self.repository.yield_campaign_run(campaign["id"], run["id"], token)
+                    return
                 if exc.is_throttle and not exc.outcome_unknown:
                     throttle_message = (
                         "[meta_throttled] Meta temporarily limited this sender. "
-                        "The retry will wait for the cooldown."
+                        "Remaining recipients will wait for the cooldown."
                     )
                     await self.repository.mark_campaign_delivery(
-                        delivery["delivery_id"], "failed", error=throttle_message
+                        delivery["delivery_id"], "failed", error=throttle_message, meta_error_code=exc.code
                     )
                     if not exc.cooldown_active:
                         await self.repository.trip_waba_throttle(throttle_message, exc.retry_after)
-                    await self.repository.fail_campaign_run(
-                        campaign["id"], run["id"], throttle_message
-                    )
+                    await self.repository.yield_campaign_run(campaign["id"], run["id"], token)
                     return
                 await self.repository.mark_campaign_delivery(
                     delivery["delivery_id"],
@@ -340,22 +367,23 @@ class CampaignScheduler:
                         else str(exc)[:2000]
                     ),
                 )
-            finally:
-                if send_started:
-                    self._next_send_at = loop.time() + send_delay
-        await self.repository.finish_campaign_run(campaign["id"], run["id"])
+        await self.repository.finish_campaign_run(campaign["id"], run["id"], token)
 
 
 def infer_media_type(mime_type: str) -> str | None:
-    if mime_type.startswith("image/"):
+    if mime_type in {"image/jpeg", "image/png"}:
         return "IMAGE"
-    if mime_type.startswith("video/"):
+    if mime_type in {"video/mp4", "video/3gpp"}:
         return "VIDEO"
     if mime_type in {
         "application/pdf",
         "application/msword",
+        "application/vnd.ms-excel",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "text/plain",
     }:
         return "DOCUMENT"
-    guessed = mimetypes.guess_extension(mime_type)
-    return "DOCUMENT" if guessed else None
+    return None

@@ -6,10 +6,14 @@ export default function Drawer({ open, onOpenChange, kicker, title, description,
     <Dialog.Portal>
       <Dialog.Overlay className="drawer-backdrop" />
       <Dialog.Content className={`drawer ${className}`.trim()}>
-        <Dialog.Close asChild><button className="drawer-close" aria-label={`Close ${title}`}><X /></button></Dialog.Close>
-        {kicker && <span className="eyebrow">{kicker}</span>}
-        <Dialog.Title>{title}</Dialog.Title>
-        {description && <Dialog.Description>{description}</Dialog.Description>}
+        <div className="drawer-header">
+          <div className="drawer-header-text">
+            {kicker && <span className="eyebrow">{kicker}</span>}
+            <Dialog.Title>{title}</Dialog.Title>
+            {description && <Dialog.Description>{description}</Dialog.Description>}
+          </div>
+          <Dialog.Close asChild><button className="drawer-close" aria-label={`Close ${title}`}><X size={16} /></button></Dialog.Close>
+        </div>
         <div className="drawer-body">{children}</div>
         {footer && <footer className="drawer-footer">{footer}</footer>}
       </Dialog.Content>

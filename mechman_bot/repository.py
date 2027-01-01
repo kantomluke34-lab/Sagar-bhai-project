@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -12,21 +11,23 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
+from .billing import BillingRepository
+from .bot_reply_repository import BotReplyRepository
+from .campaign_repository import CampaignRepository
+from .coexistence_repository import CoexistenceRepository
+from .crm_deals_repository import CRMDealsRepository
 from .database import (
     AppSetting,
+    BotReplyJob,
     Campaign,
     CampaignDelivery,
-    CampaignEvent,
-    CampaignRecipient,
     CampaignRun,
     Contact,
     ContactConsent,
     Conversation,
     Database,
-    DMFlow,
-    DMFlowExecution,
-    DMFlowExecutionEvent,
-    DMFlowVersion,
+    EarlyMessageReceipt,
+    ManualMessageSend,
     MediaAsset,
     Meeting,
     MeetingHistory,
@@ -36,50 +37,26 @@ from .database import (
     RecipientList,
     RecipientListMember,
     User,
+    WhatsAppMarketingStop,
     as_dict,
 )
-from .dm_flows import FlowGraph, graph_checksum, graph_indexes
-from .waba import CAMPAIGN_RETRY_SEND_DELAY, SENDER_THROTTLE_CODES
-
-THROTTLE_SETTING = "waba_throttle"
-RETRY_BACKOFF_MINUTES = (15, 30, 60, 120)
-
-
-def _cooldown_until(setting: AppSetting | None) -> datetime | None:
-    if setting:
-        try:
-            until = datetime.fromisoformat(str(setting.value.get("until")))
-            return until if until.tzinfo else None
-        except (TypeError, ValueError):
-            pass
-    return None
-
-
-def _retryable_delivery(delivery: CampaignDelivery) -> bool:
-    error = (delivery.error or "").lower()
-    return (
-        delivery.status == "failed"
-        and not (delivery.delivered_at or delivery.read_at)
-        and delivery.meta_error_code not in {131026, 131049, 131050}
-        and not any(
-            phrase in error
-            for phrase in ("undeliverable", "healthy ecosystem", "verify delivery", "no longer opted in")
-        )
-        and (
-            not delivery.wa_message_id
-            or delivery.meta_error_code is not None
-            or bool(error)
-        )
-    )
-
-
-def _rate_limited_delivery(delivery: CampaignDelivery) -> bool:
-    error = (delivery.error or "").lower()
-    return (
-        delivery.meta_error_code in SENDER_THROTTLE_CODES
-        or error.startswith("[meta_throttled]")
-        or "too many messages sent from this phone number" in error
-    )
+from .delivery_state import (
+    OUTBOUND_STATUS_RANK,
+    RETRY_BACKOFF_MINUTES,
+    THROTTLE_SETTING,
+    cooldown_until,
+    lock_message_receipt,
+    phone_aliases,
+    receipt_advances,
+)
+from .dm_flow_repository import DMFlowRepository
+from .inbox_queries import InboxQueries
+from .rate_limits import (
+    DEFAULT_RATE_LIMIT_SETTINGS,
+    RATE_LIMIT_SETTINGS_KEY,
+    normalize_portfolio_tier,
+)
+from .waba import SENDER_THROTTLE_CODES
 
 DEFAULT_NOTIFICATION_SETTINGS = {
     "reminder_enabled": True,
@@ -97,13 +74,15 @@ DEFAULT_NOTIFICATION_SETTINGS = {
 }
 
 
-def phone_aliases(phone: str) -> list[str]:
-    if len(phone) == 12 and phone.startswith("91") and phone[2] in "6789":
-        return [phone, phone[2:]]
-    return [phone]
-
-
-class CRMRepository:
+class CRMRepository(
+    CampaignRepository,
+    InboxQueries,
+    DMFlowRepository,
+    BotReplyRepository,
+    BillingRepository,
+    CoexistenceRepository,
+    CRMDealsRepository,
+):
     def __init__(self, database: Database) -> None:
         self.database = database
 
@@ -113,12 +92,16 @@ class CRMRepository:
                 select(User).where(func.lower(User.username) == username.lower())
             )
             if user is None:
-                session.add(
-                    User(username=username, full_name="Mechman Admin", password_hash=password_hash)
+                await session.execute(
+                    pg_insert(User)
+                    .values(username=username, full_name="Mechman Admin", password_hash=password_hash)
+                    .on_conflict_do_nothing(index_elements=[User.username])
                 )
-            setting = await session.get(AppSetting, "notifications")
-            if setting is None:
-                session.add(AppSetting(key="notifications", value=DEFAULT_NOTIFICATION_SETTINGS))
+            await session.execute(
+                pg_insert(AppSetting)
+                .values(key="notifications", value=DEFAULT_NOTIFICATION_SETTINGS)
+                .on_conflict_do_nothing(index_elements=[AppSetting.key])
+            )
             await session.commit()
 
     async def get_user_by_username(self, username: str) -> dict[str, Any] | None:
@@ -133,30 +116,40 @@ class CRMRepository:
             row = await session.get(User, user_id)
             return as_dict(row) if row else None
 
-    async def update_user_password(self, user_id: int, password_hash: str) -> bool:
+    async def update_user_password(self, user_id: int, password_hash: str) -> int | bool:
         async with self.database.session_factory() as session:
             row = await session.get(User, user_id)
             if not row:
                 return False
             row.password_hash = password_hash
+            row.token_version = int(row.token_version or 1) + 1
+            new_version = row.token_version
             await session.commit()
-            return True
+            return new_version
 
     async def upsert_conversation(
         self, phone: str, display_name: str = "", source: str = "whatsapp"
     ) -> dict[str, Any]:
         async with self.database.session_factory() as session:
-            contact = await session.scalar(select(Contact).where(Contact.phone == phone))
+            await lock_message_receipt(session, f"conversation:{phone}")
+            contact_query = (
+                select(Contact)
+                .where(Contact.phone.in_(phone_aliases(phone)))
+                .order_by((Contact.phone == phone).desc(), Contact.id)
+                .limit(1)
+            )
+            contact = await session.scalar(contact_query)
             if contact is None:
-                contact = Contact(
-                    name=display_name or "WhatsApp contact", phone=phone, source=source
+                await session.execute(
+                    pg_insert(Contact)
+                    .values(name=display_name or "WhatsApp contact", phone=phone, source=source)
+                    .on_conflict_do_nothing(index_elements=[Contact.phone])
                 )
-                session.add(contact)
-                await session.flush()
-            elif display_name and contact.name in {"", "WhatsApp contact"}:
+                contact = (await session.scalars(contact_query)).one()
+            if display_name and contact.name in {"", "WhatsApp contact"}:
                 contact.name = display_name
             conversation = await session.scalar(
-                select(Conversation).where(Conversation.phone == phone)
+                select(Conversation).where(Conversation.contact_id == contact.id)
             )
             if conversation is None:
                 conversation = Conversation(
@@ -196,50 +189,6 @@ class CRMRepository:
             )
             return as_dict(conversation) if conversation else None
 
-    async def save_bot_state(self, conversation_id: int, state: dict[str, Any]) -> None:
-        async with self.database.session_factory() as session:
-            conversation = await session.get(Conversation, conversation_id)
-            if conversation:
-                conversation.bot_state = state
-                conversation.language = str(state.get("language", conversation.language))
-                await session.commit()
-
-    async def list_conversations(self, query: str = "") -> list[dict[str, Any]]:
-        async with self.database.session_factory() as session:
-            statement = (
-                select(Conversation)
-                .options(selectinload(Conversation.contact))
-                .order_by(Conversation.last_message_at.desc().nullslast(), Conversation.id.desc())
-            )
-            if query:
-                pattern = f"%{query}%"
-                statement = statement.join(Contact).where(
-                    or_(
-                        Contact.name.ilike(pattern),
-                        Contact.phone.ilike(pattern),
-                        Contact.company.ilike(pattern),
-                        select(Message.id)
-                        .where(
-                            Message.conversation_id == Conversation.id, Message.body.ilike(pattern)
-                        )
-                        .exists(),
-                    )
-                )
-            rows = (await session.scalars(statement)).all()
-            results = []
-            for row in rows:
-                item = as_dict(row)
-                item["contact_name"] = row.contact.name
-                last = await session.scalar(
-                    select(Message)
-                    .where(Message.conversation_id == row.id)
-                    .order_by(Message.occurred_at.desc())
-                    .limit(1)
-                )
-                item["last_message"] = last.body if last else ""
-                results.append(item)
-            return results
-
     async def set_takeover(self, conversation_id: int, taken_over: bool) -> dict[str, Any] | None:
         async with self.database.session_factory() as session:
             conversation = await session.get(Conversation, conversation_id)
@@ -263,8 +212,18 @@ class CRMRepository:
         status: str = "received",
         metadata: dict[str, Any] | None = None,
         occurred_at: datetime | None = None,
+        manual_send_key: str | None = None,
+        queue_bot_reply: bool = False,
+        bot_state: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         async with self.database.session_factory() as session:
+            if direction == "outbound" and wa_message_id:
+                await lock_message_receipt(session, wa_message_id)
+                receipt = await session.get(EarlyMessageReceipt, wa_message_id)
+                if receipt and receipt_advances(status, receipt.status):
+                    status = receipt.status
+                    if receipt.error:
+                        metadata = {**(metadata or {}), "error": receipt.error}
             message = Message(
                 conversation_id=conversation_id,
                 direction=direction,
@@ -277,31 +236,43 @@ class CRMRepository:
                 occurred_at=occurred_at or datetime.now(UTC),
             )
             session.add(message)
-            conversation = await session.get(Conversation, conversation_id)
-            if conversation:
-                conversation.last_message_at = message.occurred_at
             try:
+                if queue_bot_reply:
+                    # Sequence inbox emissions by the order they acquire this thread lock.
+                    await session.scalar(
+                        select(Conversation.id).where(Conversation.id == conversation_id)
+                        .with_for_update().execution_options(autoflush=False)
+                    )
+                    await session.flush()
+                    session.add(BotReplyJob(message_id=message.id, conversation_id=conversation_id))
+                conversation_updates: dict[str, Any] = {
+                    "last_message_at": func.greatest(Conversation.last_message_at, message.occurred_at),
+                }
+                if bot_state is not None:
+                    conversation_updates["bot_state"] = bot_state
+                    if bot_state.get("language"):
+                        conversation_updates["language"] = str(bot_state["language"])
+                await session.execute(
+                    update(Conversation)
+                    .where(Conversation.id == conversation_id)
+                    .values(**conversation_updates)
+                )
+                if manual_send_key:
+                    await session.execute(
+                        update(ManualMessageSend)
+                        .where(
+                            ManualMessageSend.conversation_id == conversation_id,
+                            ManualMessageSend.idempotency_key == manual_send_key,
+                            ManualMessageSend.status == "sending",
+                        )
+                        .values(status="accepted", wa_message_id=wa_message_id)
+                    )
                 await session.commit()
             except IntegrityError:
                 await session.rollback()
                 return None
             await session.refresh(message)
             return as_dict(message)
-
-    async def list_messages(
-        self, conversation_id: int, limit: int = 200, offset: int = 0
-    ) -> list[dict[str, Any]]:
-        async with self.database.session_factory() as session:
-            rows = (
-                await session.scalars(
-                    select(Message)
-                    .where(Message.conversation_id == conversation_id)
-                    .order_by(Message.occurred_at.desc(), Message.id.desc())
-                    .offset(offset)
-                    .limit(limit)
-                )
-            ).all()
-            return [as_dict(row) for row in reversed(rows)]
 
     async def within_service_window(self, conversation_id: int) -> bool:
         async with self.database.session_factory() as session:
@@ -313,6 +284,124 @@ class CRMRepository:
             )
             return bool(last_inbound and last_inbound >= datetime.now(UTC) - timedelta(hours=24))
 
+    async def get_service_window_status(self, conversation_id: int) -> dict[str, Any]:
+        async with self.database.session_factory() as session:
+            last_inbound = await session.scalar(
+                select(func.max(Message.occurred_at)).where(
+                    Message.conversation_id == conversation_id,
+                    Message.direction == "inbound",
+                )
+            )
+        if last_inbound is None:
+            return {
+                "open": False,
+                "last_inbound_at": None,
+                "expires_at": None,
+                "remaining_seconds": 0,
+            }
+        if last_inbound.tzinfo is None:
+            last_inbound = last_inbound.replace(tzinfo=UTC)
+        expires_at = last_inbound + timedelta(hours=24)
+        remaining_seconds = max(0, int((expires_at - datetime.now(UTC)).total_seconds()))
+        return {
+            "open": remaining_seconds > 0,
+            "last_inbound_at": last_inbound,
+            "expires_at": expires_at,
+            "remaining_seconds": remaining_seconds,
+        }
+
+    async def last_outbound_message_at(self, conversation_id: int) -> datetime | None:
+        async with self.database.session_factory() as session:
+            ts = await session.scalar(
+                select(func.max(Message.occurred_at)).where(
+                    Message.conversation_id == conversation_id,
+                    Message.direction == "outbound",
+                )
+            )
+        if ts is not None and ts.tzinfo is None:
+            ts = ts.replace(tzinfo=UTC)
+        return ts
+
+    async def count_recent_automated_replies(
+        self, conversation_id: int, *, window_minutes: int = 60
+    ) -> int:
+        cutoff = datetime.now(UTC) - timedelta(minutes=max(1, window_minutes))
+        async with self.database.session_factory() as session:
+            count = await session.scalar(
+                select(func.count(Message.id)).where(
+                    Message.conversation_id == conversation_id,
+                    Message.direction == "outbound",
+                    Message.sender.in_(("bot", "dm_flow")),
+                    Message.occurred_at >= cutoff,
+                )
+            )
+        return int(count or 0)
+
+    async def count_inbound_messages(self, conversation_id: int) -> int:
+        async with self.database.session_factory() as session:
+            count = await session.scalar(
+                select(func.count(Message.id)).where(
+                    Message.conversation_id == conversation_id,
+                    Message.direction == "inbound",
+                )
+            )
+        return int(count or 0)
+
+    async def has_prior_inbound_message(
+        self, conversation_id: int, before_message_id: int
+    ) -> bool:
+        async with self.database.session_factory() as session:
+            prior = await session.scalar(
+                select(Message.id)
+                .where(
+                    Message.conversation_id == conversation_id,
+                    Message.direction == "inbound",
+                    Message.id < before_message_id,
+                )
+                .limit(1)
+            )
+        return prior is not None
+
+    async def get_manual_message_send(self, conversation_id: int, key: str) -> dict[str, Any] | None:
+        async with self.database.session_factory() as session:
+            row = await session.get(ManualMessageSend, (conversation_id, key))
+            return as_dict(row) if row else None
+
+    async def claim_manual_message_send(self, conversation_id: int, key: str, request_hash: str) -> bool:
+        async with self.database.session_factory() as session:
+            statement = pg_insert(ManualMessageSend).values(
+                conversation_id=conversation_id,
+                idempotency_key=key,
+                request_hash=request_hash,
+                status="sending",
+            )
+            statement = statement.on_conflict_do_update(
+                index_elements=["conversation_id", "idempotency_key"],
+                set_={"status": "sending"},
+                where=and_(
+                    ManualMessageSend.request_hash == request_hash,
+                    ManualMessageSend.status == "failed",
+                ),
+            ).returning(ManualMessageSend.idempotency_key)
+            claimed = await session.scalar(statement)
+            await session.commit()
+            return claimed is not None
+
+    async def finish_manual_message_send(
+        self, conversation_id: int, key: str, status: str, wa_message_id: str | None = None
+    ) -> None:
+        async with self.database.session_factory() as session:
+            await session.execute(
+                update(ManualMessageSend)
+                .where(
+                    ManualMessageSend.conversation_id == conversation_id,
+                    ManualMessageSend.idempotency_key == key,
+                    ManualMessageSend.status == "sending",
+                )
+                .values(status=status, wa_message_id=wa_message_id)
+            )
+            await session.commit()
+
     async def update_message_status(
         self,
         wa_message_id: str,
@@ -322,30 +411,39 @@ class CRMRepository:
         error_subcode: int | None = None,
         *,
         campaign_delivery_id: int | None = None,
+        pricing: dict[str, Any] | None = None,
     ) -> None:
-        ranks = {"pending": 0, "sending": 0, "accepted": 1, "sent": 2, "delivered": 3, "read": 4}
+        if not wa_message_id or len(wa_message_id) > 200:
+            return
+        if status not in OUTBOUND_STATUS_RANK and status != "failed":
+            return
         sender_limited = status == "failed" and (
             error_code in SENDER_THROTTLE_CODES
             or (error_code is None and "too many messages sent from this phone number" in (error or "").lower())
         )
 
-        def should_advance(current: str, incoming: str) -> bool:
-            if current == "failed":
-                return incoming in {"delivered", "read"}
-            if current == "read":
-                return False
-            if incoming == "failed":
-                return ranks.get(current, 0) < ranks["delivered"]
-            return ranks.get(incoming, -1) >= ranks.get(current, 0)
-
         async with self.database.session_factory() as session:
+            await lock_message_receipt(session, wa_message_id)
             now = datetime.now(UTC)
             row = await session.scalar(
-                select(Message).where(Message.wa_message_id == wa_message_id).with_for_update()
+                select(Message).where(Message.wa_message_id == wa_message_id, Message.direction == "outbound")
             )
-            message_changed = row is not None and should_advance(row.status, status)
+            message_changed = row is not None and receipt_advances(row.status, status)
             if message_changed and row:
                 row.status = status
+                metadata = dict(row.metadata_json or {})
+                if status == "failed" and error:
+                    metadata["error"] = error[:2000]
+                elif status in {"delivered", "read"}:
+                    metadata.pop("error", None)
+                row.metadata_json = metadata
+            notification = await session.scalar(
+                select(NotificationDelivery).where(NotificationDelivery.wa_message_id == wa_message_id)
+            )
+            notification_changed = notification is not None and receipt_advances(notification.status, status)
+            if notification_changed and notification:
+                notification.status = status
+                notification.error = (error or "Meta reported delivery failure")[:2000] if status == "failed" else None
             delivery = await session.scalar(
                 select(CampaignDelivery)
                 .where(CampaignDelivery.wa_message_id == wa_message_id)
@@ -362,9 +460,11 @@ class CRMRepository:
                 ):
                     delivery = candidate
             run = await session.get(CampaignRun, delivery.run_id) if delivery else None
+            campaign = None
             if run and delivery:
                 # Campaign update paths acquire the campaign lock before the delivery lock.
-                await session.get(Campaign, run.campaign_id, with_for_update=True)
+                campaign = await session.get(Campaign, run.campaign_id, with_for_update=True)
+                await session.refresh(run)
                 delivery = await session.get(
                     CampaignDelivery, delivery.id, with_for_update=True, populate_existing=True
                 )
@@ -373,7 +473,7 @@ class CRMRepository:
                     or (delivery.wa_message_id is None and delivery.status == "skipped")
                 ):
                     delivery = None
-            delivery_changed = delivery is not None and should_advance(delivery.status, status)
+            delivery_changed = delivery is not None and receipt_advances(delivery.status, status)
             if delivery_changed and delivery:
                 delivery.wa_message_id = wa_message_id
                 delivery.accepted_at = delivery.accepted_at or now
@@ -388,16 +488,67 @@ class CRMRepository:
                     delivery.error = error or "Meta reported delivery failure"
                 if status in {"delivered", "read"}:
                     delivery.error = None
-                if run:
+                if run and campaign:
+                    campaign.updated_at = now
                     await self._refresh_campaign_counts(session, run.campaign_id)
-            if sender_limited and (message_changed or delivery_changed or not (row or delivery)):
+                    await self._reconcile_finished_run(session, run)
+            receipt_changed = False
+            if row is None and delivery is None:
+                receipt = await session.get(EarlyMessageReceipt, wa_message_id)
+                if receipt is None:
+                    receipt = EarlyMessageReceipt(wa_message_id=wa_message_id, status=status)
+                    session.add(receipt)
+                    receipt_changed = True
+                elif receipt_advances(receipt.status, status):
+                    receipt.status = status
+                    receipt_changed = True
+                if receipt_changed:
+                    receipt.error = (error or "Meta reported delivery failure")[:2000] if status == "failed" else None
+                    receipt.meta_error_code = error_code
+                    receipt.meta_error_subcode = error_subcode
+                    receipt.received_at = now
+            if sender_limited and (message_changed or delivery_changed or notification_changed or receipt_changed):
                 await self._set_waba_throttle(
                     session,
                     error or "Meta temporarily limited this sender",
                     now=now,
                 )
-            if row or delivery or sender_limited:
-                await session.commit()
+            is_mobile_app_echo = row is not None and row.sender == "mobile_app"
+            await session.commit()
+        if not is_mobile_app_echo:
+            pricing_data = pricing if isinstance(pricing, dict) else {}
+            billable_raw = pricing_data.get("billable")
+            billable = bool(billable_raw) if isinstance(billable_raw, bool) else None
+            pricing_type = str(pricing_data.get("type") or "").upper()
+            if pricing_type in {"FREE_CUSTOMER_SERVICE", "FREE_ENTRY_POINT"}:
+                billable = False
+            await self.record_outbound_billing_event(
+                wa_message_id,
+                source="webhook",
+                category=str(pricing_data.get("category") or "") or None,
+                status=status,
+                billable=billable,
+                pricing_model=str(pricing_data.get("pricing_model") or "") or None,
+                meta_error_code=error_code,
+            )
+        if status == "failed" and error_code == 131042:
+            await self.record_payment_blocked(
+                error or "Meta rejected a message due to insufficient prepaid balance (131042)."
+            )
+
+    async def prune_early_message_receipts(self) -> None:
+        async with self.database.session_factory() as session:
+            expired = (
+                select(EarlyMessageReceipt.wa_message_id)
+                .where(EarlyMessageReceipt.received_at < datetime.now(UTC) - timedelta(days=7))
+                .order_by(EarlyMessageReceipt.received_at)
+                .limit(500)
+                .with_for_update(skip_locked=True)
+            )
+            await session.execute(
+                delete(EarlyMessageReceipt).where(EarlyMessageReceipt.wa_message_id.in_(expired))
+            )
+            await session.commit()
 
     async def _set_waba_throttle(
         self, session: Any, reason: str, *, now: datetime, retry_after: int = 0
@@ -406,7 +557,7 @@ class CRMRepository:
             pg_insert(AppSetting).values(key=THROTTLE_SETTING, value={}).on_conflict_do_nothing()
         )
         setting = await session.get(AppSetting, THROTTLE_SETTING, with_for_update=True)
-        until = _cooldown_until(setting)
+        until = cooldown_until(setting)
         level = setting.value.get("level", 0)
         if not isinstance(level, int):
             level = 0
@@ -431,8 +582,45 @@ class CRMRepository:
 
     async def waba_throttled(self) -> bool:
         async with self.database.session_factory() as session:
-            until = _cooldown_until(await session.get(AppSetting, THROTTLE_SETTING))
+            until = cooldown_until(await session.get(AppSetting, THROTTLE_SETTING))
             return until is not None and until > datetime.now(UTC)
+
+    async def waba_throttle_status(self) -> dict[str, Any]:
+        async with self.database.session_factory() as session:
+            setting = await session.get(AppSetting, THROTTLE_SETTING)
+            until = cooldown_until(setting)
+            now = datetime.now(UTC)
+            active = until is not None and until > now
+            return {
+                "active": active,
+                "until": until.isoformat() if active and until else None,
+                "reason": str((setting.value or {}).get("reason") or "") if active and setting else None,
+                "backoff_level": int((setting.value or {}).get("level") or 0) if active and setting else 0,
+            }
+
+    async def get_rate_limit_settings(self) -> dict[str, Any]:
+        async with self.database.session_factory() as session:
+            row = await session.get(AppSetting, RATE_LIMIT_SETTINGS_KEY)
+            stored = dict(row.value) if row and isinstance(row.value, dict) else {}
+        return {**DEFAULT_RATE_LIMIT_SETTINGS, **stored}
+
+    async def save_rate_limit_settings(self, values: dict[str, Any]) -> dict[str, Any]:
+        current = await self.get_rate_limit_settings()
+        merged = {**current, **values}
+        async with self.database.session_factory() as session:
+            row = await session.get(AppSetting, RATE_LIMIT_SETTINGS_KEY)
+            if row is None:
+                session.add(AppSetting(key=RATE_LIMIT_SETTINGS_KEY, value=merged))
+            else:
+                row.value = merged
+            await session.commit()
+        return merged
+
+    async def record_detected_portfolio_tier(self, tier: str) -> None:
+        normalized = normalize_portfolio_tier(tier)
+        if not normalized:
+            return
+        await self.save_rate_limit_settings({"detected_portfolio_tier": normalized})
 
     async def create_meeting(
         self, data: dict[str, Any], changed_by: str = "booking_form"
@@ -461,30 +649,45 @@ class CRMRepository:
                 (item for item in matches if item.phone == data["phone"]),
                 matches[0] if matches else None,
             )
+            company_value = str(data.get("company") or "").strip()
+            city_value = str(data.get("city") or "").strip()
             if contact is None:
                 contact = Contact(
                     name=data["name"],
                     phone=data["phone"],
                     email=data.get("email"),
+                    company=company_value or None,
+                    city=city_value or None,
                     source=data.get("source", "web_form"),
+                    lead_stage=data.get("lead_stage") or "new",
                 )
                 session.add(contact)
                 await session.flush()
-            else:
+            elif data.get("source", "web_form") != "web_form":
                 contact.name = data["name"] or contact.name
                 contact.email = data.get("email") or contact.email
-            if "lead_stage" in data:
-                contact.lead_stage = data["lead_stage"]
+                if company_value:
+                    contact.company = company_value
+                if city_value:
+                    contact.city = city_value
+            else:
+                if not contact.company and company_value:
+                    contact.company = company_value
+                if not contact.city and city_value:
+                    contact.city = city_value
             conversation = await session.scalar(
                 select(Conversation).where(Conversation.contact_id == contact.id)
             )
+            meeting_columns = {column.key for column in Meeting.__table__.columns}
             meeting = Meeting(
                 contact_id=contact.id,
                 conversation_id=conversation.id if conversation else None,
+                lead_stage=contact.lead_stage,
                 **{
                     key: value
                     for key, value in data.items()
-                    if key not in {"contact_id", "conversation_id"}
+                    if key in meeting_columns
+                    and key not in {"contact_id", "conversation_id", "lead_stage"}
                 },
             )
             session.add(meeting)
@@ -533,11 +736,17 @@ class CRMRepository:
             if status:
                 statement = statement.where(Meeting.status == status)
             if date_from:
-                statement = statement.where(Meeting.start_at >= datetime.fromisoformat(date_from))
+                try:
+                    statement = statement.where(Meeting.start_at >= datetime.fromisoformat(date_from))
+                except ValueError as exc:
+                    raise ValueError("Invalid date_from format; use ISO-8601 (YYYY-MM-DD)") from exc
             if date_to:
-                statement = statement.where(
-                    Meeting.start_at < datetime.fromisoformat(date_to) + timedelta(days=1)
-                )
+                try:
+                    statement = statement.where(
+                        Meeting.start_at < datetime.fromisoformat(date_to) + timedelta(days=1)
+                    )
+                except ValueError as exc:
+                    raise ValueError("Invalid date_to format; use ISO-8601 (YYYY-MM-DD)") from exc
             rows = (await session.scalars(statement)).all()
             return [as_dict(row) for row in rows]
 
@@ -547,6 +756,9 @@ class CRMRepository:
             if not meeting:
                 return None
             result = as_dict(meeting)
+            result["contact_lead_stage"] = await session.scalar(
+                select(Contact.lead_stage).where(Contact.id == meeting.contact_id)
+            )
             history = (
                 await session.scalars(
                     select(MeetingHistory)
@@ -583,7 +795,18 @@ class CRMRepository:
                 )
                 if conflict is not None:
                     raise ValueError("That slot is no longer available")
-            for key, value in values.items():
+            changes = dict(values)
+            expected_stage = changes.pop("expected_contact_lead_stage", None)
+            next_stage = changes.get("lead_stage")
+            if next_stage is not None and (
+                expected_stage is not None or next_stage != meeting.lead_stage
+            ):
+                contact = await session.get(Contact, meeting.contact_id, with_for_update=True)
+                if contact:
+                    if expected_stage is not None and contact.lead_stage != expected_stage:
+                        raise ValueError("The CRM stage changed. Reopen the meeting before updating it.")
+                    contact.lead_stage = next_stage
+            for key, value in changes.items():
                 if not hasattr(meeting, key):
                     continue
                 old = getattr(meeting, key)
@@ -598,10 +821,6 @@ class CRMRepository:
                             changed_by=changed_by,
                         )
                     )
-            if "lead_stage" in values:
-                contact = await session.get(Contact, meeting.contact_id)
-                if contact:
-                    contact.lead_stage = values["lead_stage"]
             await session.commit()
         return await self.get_meeting(meeting_id)
 
@@ -647,10 +866,10 @@ class CRMRepository:
             )
             count_statement = select(func.count(Contact.id))
             if consent_status:
-                statement = statement.where(ContactConsent.status == consent_status)
+                statement = statement.where(ContactConsent.status == consent_status, ~self._marketing_stopped())
                 count_statement = count_statement.join(
                     ContactConsent, ContactConsent.contact_id == Contact.id
-                ).where(ContactConsent.status == consent_status)
+                ).where(ContactConsent.status == consent_status, ~self._marketing_stopped())
             if query:
                 pattern = f"%{query}%"
                 condition = or_(
@@ -685,7 +904,10 @@ class CRMRepository:
         self, values: dict[str, Any], contact_id: int | None = None
     ) -> dict[str, Any] | None:
         async with self.database.session_factory() as session:
-            contact = await session.get(Contact, contact_id) if contact_id else Contact()
+            contact = (
+                await session.get(Contact, contact_id, with_for_update=True)
+                if contact_id else Contact()
+            )
             if contact is None:
                 return None
             duplicate = await session.scalar(
@@ -711,7 +933,36 @@ class CRMRepository:
                     .where(Meeting.contact_id == contact_id)
                     .values(phone=values["phone"])
                 )
+                new_phone = values["phone"]
+                if (
+                    contact.phone not in phone_aliases(new_phone)
+                    and new_phone not in phone_aliases(contact.phone)
+                ):
+                    consent = await session.get(ContactConsent, contact_id, with_for_update=True)
+                    if consent:
+                        consent.status = "unknown"
+                        consent.source = None
+                        consent.captured_at = None
+                        consent.revoked_at = None
+                        consent.evidence = {}
+            writable_fields = {
+                "name",
+                "phone",
+                "email",
+                "company",
+                "designation",
+                "city",
+                "source",
+                "lead_stage",
+                "lead_status",
+                "assigned_to",
+                "notes",
+            }
             for key, value in values.items():
+                if key not in writable_fields:
+                    continue
+                if key == "assigned_to" and isinstance(value, str):
+                    value = value.strip() or None
                 setattr(contact, key, value)
             session.add(contact)
             try:
@@ -722,6 +973,18 @@ class CRMRepository:
             return as_dict(contact)
 
     async def import_contacts(self, rows: list[dict[str, Any]]) -> dict[str, int]:
+        writable_fields = {
+            "name",
+            "phone",
+            "email",
+            "company",
+            "designation",
+            "city",
+            "lead_stage",
+            "lead_status",
+            "assigned_to",
+            "notes",
+        }
         async with self.database.session_factory() as session:
             phones = {alias for row in rows for alias in phone_aliases(row["phone"])}
             existing = set(
@@ -734,7 +997,8 @@ class CRMRepository:
                 if any(alias in existing for alias in phone_aliases(row["phone"])):
                     continue
                 existing.add(row["phone"])
-                session.add(Contact(**{**row, "source": "crm_import"}))
+                filtered = {k: v for k, v in row.items() if k in writable_fields}
+                session.add(Contact(**{**filtered, "source": "crm_import"}))
                 added += 1
             try:
                 await session.commit()
@@ -754,14 +1018,11 @@ class CRMRepository:
             result["consent_status"] = consent.status if consent else "unknown"
             result["consent_source"] = consent.source if consent else None
             result["consent_captured_at"] = consent.captured_at if consent else None
-            meetings = (
-                await session.scalars(
-                    select(Meeting)
-                    .where(Meeting.contact_id == contact_id)
-                    .order_by(Meeting.start_at.desc())
-                )
-            ).all()
-            result["meetings"] = [as_dict(row) for row in meetings]
+            bundle = await self._load_contact_context_in_session(session, contact_id, contact)
+            result["meetings"] = bundle["meetings"]
+            result["deals"] = bundle["deals"]
+            result["tasks"] = bundle["tasks"]
+            result["conversation_id"] = bundle["conversation_id"]
             return result
 
     async def analytics(self) -> dict[str, Any]:
@@ -872,16 +1133,105 @@ class CRMRepository:
                 results.append(item)
             return results
 
-    async def delivery_exists(self, meeting_id: int, key: str) -> bool:
+    async def claim_notification_delivery(
+        self,
+        meeting: dict[str, Any],
+        kind: str,
+        message: str,
+        now: datetime,
+        *,
+        marketing: bool = False,
+    ) -> int | None:
         async with self.database.session_factory() as session:
-            count = await session.scalar(
-                select(func.count(NotificationDelivery.id)).where(
-                    NotificationDelivery.meeting_id == meeting_id,
-                    NotificationDelivery.notification_key == key,
-                    NotificationDelivery.status != "failed",
-                )
+            current = await session.get(Meeting, meeting["id"], with_for_update=True)
+            if (
+                current is None
+                or current.start_at != meeting["start_at"]
+                or current.phone != meeting["phone"]
+            ):
+                return None
+            slot_id, slot_changed_at = (await session.execute(
+                select(MeetingHistory.id, MeetingHistory.created_at)
+                .where(MeetingHistory.meeting_id == current.id, MeetingHistory.action == "start_at_changed")
+                .order_by(MeetingHistory.id.desc())
+                .limit(1)
+            )).first() or (0, current.created_at)
+            if slot_id != meeting["slot_revision"]:
+                return None
+            reminder = kind == "reminder"
+            if reminder:
+                if current.status not in {"confirmed", "scheduled"} or current.start_at <= now:
+                    return None
+            elif (
+                current.status != "completed"
+                or await session.scalar(self._notification_completion(current.id)) != meeting["completed_at"]
+            ):
+                return None
+            if marketing:
+                contact = await session.get(Contact, current.contact_id, with_for_update=True)
+                if not await self._contact_opted_in(session, contact, current.phone, lock=True):
+                    raise ValueError("This contact has not opted in to WhatsApp marketing messages")
+            if await session.scalar(
+                select(self._notification_attempt_exists(current.id, kind, slot_id, slot_changed_at))
+            ):
+                return None
+            statement = pg_insert(NotificationDelivery).values(
+                meeting_id=current.id,
+                notification_key=f"{kind}@{slot_id}",
+                recipient=current.phone,
+                message=message,
+                status="sending",
             )
-            return bool(count)
+            claim = statement.on_conflict_do_update(
+                index_elements=["meeting_id", "notification_key"],
+                set_={
+                    "status": "sending",
+                    "recipient": statement.excluded.recipient,
+                    "message": statement.excluded.message,
+                    "error": None,
+                    "sent_at": func.now(),
+                },
+                where=and_(
+                    NotificationDelivery.status == "failed",
+                    NotificationDelivery.wa_message_id.is_(None),
+                ),
+            ).returning(NotificationDelivery.id)
+            delivery_id = await session.scalar(claim)
+            await session.commit()
+            return delivery_id
+
+    async def finish_notification_delivery(
+        self,
+        delivery_id: int,
+        status: str,
+        *,
+        wa_message_id: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        async with self.database.session_factory() as session:
+            if wa_message_id:
+                await lock_message_receipt(session, wa_message_id)
+                receipt = await session.get(EarlyMessageReceipt, wa_message_id)
+                if receipt and receipt_advances(status, receipt.status):
+                    status, error = receipt.status, receipt.error
+            await session.execute(
+                update(NotificationDelivery)
+                .where(NotificationDelivery.id == delivery_id, NotificationDelivery.status == "sending")
+                .values(status=status, wa_message_id=wa_message_id, error=error)
+            )
+            await session.commit()
+
+    async def recover_notification_deliveries(self) -> None:
+        async with self.database.session_factory() as session:
+            await session.execute(
+                update(NotificationDelivery)
+                .where(
+                    NotificationDelivery.status == "sending",
+                    NotificationDelivery.sent_at < datetime.now(UTC) - timedelta(minutes=10),
+                )
+                .values(status="uncertain", error="Send result was not recorded. Verify delivery before retrying.")
+            )
+            await session.commit()
 
     async def add_delivery(self, **values: Any) -> None:
         async with self.database.session_factory() as session:
@@ -895,7 +1245,10 @@ class CRMRepository:
                     "error": statement.excluded.error,
                     "sent_at": func.now(),
                 },
-                where=NotificationDelivery.status == "failed",
+                where=and_(
+                    NotificationDelivery.status == "failed",
+                    NotificationDelivery.wa_message_id.is_(None),
+                ),
             )
             await session.execute(statement)
             await session.commit()
@@ -912,24 +1265,90 @@ class CRMRepository:
             error=error[:2000],
         )
 
-    async def notification_candidates(self, start: datetime, end: datetime) -> list[dict[str, Any]]:
+    @staticmethod
+    def _notification_completion(meeting_id: int | None = None):
+        return (
+            select(func.max(MeetingHistory.created_at))
+            .where(
+                MeetingHistory.meeting_id == (Meeting.id if meeting_id is None else meeting_id),
+                MeetingHistory.action.in_(("meeting_created", "status_changed")),
+                MeetingHistory.new_value == "completed",
+            )
+            .correlate(Meeting)
+        )
+
+    @staticmethod
+    def _notification_attempt_exists(
+        meeting_id, kind: str, slot_id, slot_changed_at
+    ):
+        legacy_key = (
+            NotificationDelivery.notification_key.op("~")(r"^reminder:[0-9]+$")
+            if kind == "reminder"
+            else NotificationDelivery.notification_key == kind
+        )
+        return (
+            select(NotificationDelivery.id)
+            .where(
+                NotificationDelivery.meeting_id == meeting_id,
+                or_(
+                    NotificationDelivery.status != "failed",
+                    NotificationDelivery.wa_message_id.is_not(None),
+                ),
+                or_(
+                    NotificationDelivery.notification_key == func.concat(kind, "@", slot_id),
+                    and_(legacy_key, NotificationDelivery.sent_at >= slot_changed_at),
+                ),
+            )
+            .correlate(Meeting)
+            .exists()
+        )
+
+    async def notification_candidates(
+        self, kind: str, start: datetime, end: datetime
+    ) -> list[dict[str, Any]]:
         async with self.database.session_factory() as session:
-            rows = (
-                await session.scalars(
-                    select(Meeting).where(
-                        Meeting.status.in_(["requested", "confirmed", "scheduled", "completed"]),
-                        Meeting.start_at >= start,
-                        Meeting.start_at <= end,
-                    )
+            revisions = (
+                select(func.max(MeetingHistory.id))
+                .where(MeetingHistory.meeting_id == Meeting.id, MeetingHistory.action == "start_at_changed")
+                .correlate(Meeting)
+                .scalar_subquery()
+            )
+            slot_changed_at = (
+                select(MeetingHistory.created_at)
+                .where(MeetingHistory.id == revisions)
+                .scalar_subquery()
+            )
+            slot_id = func.coalesce(revisions, 0).label("slot_revision")
+            completed_at = self._notification_completion().scalar_subquery().label("completed_at")
+            reminder = kind == "reminder"
+            anchor = Meeting.start_at if reminder else completed_at
+            statuses = ("confirmed", "scheduled") if reminder else ("completed",)
+            rows = await session.execute(
+                select(Meeting, slot_id, completed_at)
+                .where(
+                    Meeting.status.in_(statuses),
+                    anchor > start,
+                    anchor <= end,
+                    ~self._notification_attempt_exists(
+                        Meeting.id, kind, slot_id, func.coalesce(slot_changed_at, Meeting.created_at)
+                    ),
                 )
-            ).all()
-            return [as_dict(row) for row in rows]
+                .order_by(anchor, Meeting.id)
+            )
+            return [
+                {**as_dict(meeting), "slot_revision": revision, "completed_at": completed}
+                for meeting, revision, completed in rows
+            ]
 
     async def create_template(self, values: dict[str, Any]) -> dict[str, Any]:
         async with self.database.session_factory() as session:
             row = MessageTemplate(**values)
             session.add(row)
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                raise ValueError("A template with this name and language already exists") from exc
             await session.refresh(row)
             return as_dict(row)
 
@@ -1029,26 +1448,36 @@ class CRMRepository:
     async def update_template_from_meta(
         self, name: str, language: str, values: dict[str, Any]
     ) -> None:
-        async with self.database.session_factory() as session:
-            row = await session.scalar(
-                select(MessageTemplate).where(
-                    MessageTemplate.name == name, MessageTemplate.language == language
+        template = pg_insert(MessageTemplate).values(
+            name=name,
+            language=language,
+            **({"category": "UTILITY", "status": "PENDING", "body": "Imported from Meta"} | values),
+        )
+        incoming_sync_time = template.excluded.synced_at
+        async with self.database.session_factory() as session, session.begin():
+            await session.execute(
+                template.on_conflict_do_update(
+                    index_elements=[MessageTemplate.name, MessageTemplate.language],
+                    set_={**values, "updated_at": func.now()},
+                    where=or_(
+                        MessageTemplate.synced_at.is_(None),
+                        MessageTemplate.synced_at <= incoming_sync_time,
+                    ),
                 )
             )
-            if row:
-                for key, value in values.items():
-                    setattr(row, key, value)
-            else:
-                row = MessageTemplate(
-                    name=name,
-                    language=language,
-                    category=str(values.pop("category", "UTILITY")),
-                    status=str(values.pop("status", "PENDING")),
-                    body=str(values.pop("body", "Imported from Meta")),
-                    **values,
+
+    async def apply_template_status(
+        self, meta_id: str, status: str, reason: str | None, occurred_at: datetime
+    ) -> None:
+        async with self.database.session_factory() as session, session.begin():
+            await session.execute(
+                update(MessageTemplate)
+                .where(
+                    MessageTemplate.meta_template_id == meta_id,
+                    or_(MessageTemplate.synced_at.is_(None), MessageTemplate.synced_at < occurred_at),
                 )
-                session.add(row)
-            await session.commit()
+                .values(status=status, rejection_reason=reason, synced_at=occurred_at)
+            )
 
     # -- WABA campaigns -------------------------------------------------
 
@@ -1072,163 +1501,6 @@ class CRMRepository:
                 row.meta_media_id = media_id
                 await session.commit()
 
-    # -- DM flows -------------------------------------------------------
-
-    async def list_dm_flows(self, published_only: bool = False) -> list[dict[str, Any]]:
-        async with self.database.session_factory() as session:
-            statement = (
-                select(DMFlow).where(DMFlow.archived.is_(False)).order_by(DMFlow.updated_at.desc())
-            )
-            if published_only:
-                statement = statement.where(DMFlow.status == "published")
-            rows = (await session.scalars(statement)).all()
-            results: list[dict[str, Any]] = []
-            for row in rows:
-                item = as_dict(row)
-                version = await session.scalar(
-                    select(DMFlowVersion)
-                    .where(DMFlowVersion.flow_id == row.id)
-                    .order_by(DMFlowVersion.version.desc())
-                    .limit(1)
-                )
-                item["published_version"] = as_dict(version) if version else None
-                results.append(item)
-            return results
-
-    async def get_dm_flow(self, flow_id: int) -> dict[str, Any] | None:
-        async with self.database.session_factory() as session:
-            row = await session.get(DMFlow, flow_id)
-            if not row:
-                return None
-            item = as_dict(row)
-            versions = (
-                await session.scalars(
-                    select(DMFlowVersion)
-                    .where(DMFlowVersion.flow_id == flow_id)
-                    .order_by(DMFlowVersion.version.desc())
-                )
-            ).all()
-            item["versions"] = [as_dict(version) for version in versions]
-            item["published_version"] = item["versions"][0] if item["versions"] else None
-            return item
-
-    async def get_dm_flow_version(self, version_id: int) -> dict[str, Any] | None:
-        async with self.database.session_factory() as session:
-            version = await session.get(DMFlowVersion, version_id)
-            if not version:
-                return None
-            flow = await session.get(DMFlow, version.flow_id)
-            if not flow:
-                return None
-            return {**as_dict(version), "flow_name": flow.name, "flow_archived": flow.archived}
-
-    async def create_dm_flow(
-        self, name: str, description: str, graph: dict[str, Any], created_by: str
-    ) -> dict[str, Any]:
-        validated = FlowGraph.model_validate(graph).model_dump(mode="json")
-        async with self.database.session_factory() as session:
-            row = DMFlow(
-                name=name.strip(),
-                description=description.strip(),
-                draft_graph=validated,
-                created_by=created_by,
-            )
-            session.add(row)
-            await session.commit()
-            await session.refresh(row)
-            return {**as_dict(row), "versions": [], "published_version": None}
-
-    async def update_dm_flow(
-        self,
-        flow_id: int,
-        expected_version: int,
-        name: str,
-        description: str,
-        graph: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        validated = FlowGraph.model_validate(graph).model_dump(mode="json")
-        async with self.database.session_factory() as session:
-            row = await session.get(DMFlow, flow_id, with_for_update=True)
-            if not row:
-                return None
-            if row.archived:
-                raise ValueError("Archived flows cannot be edited")
-            if row.draft_version != expected_version:
-                raise ValueError("Flow changed in another session. Reload before saving.")
-            row.name = name.strip()
-            row.description = description.strip()
-            row.draft_graph = validated
-            row.draft_version += 1
-            await session.commit()
-            await session.refresh(row)
-            return as_dict(row)
-
-    async def publish_dm_flow(
-        self, flow_id: int, expected_version: int, published_by: str
-    ) -> dict[str, Any] | None:
-        async with self.database.session_factory() as session:
-            flow = await session.get(DMFlow, flow_id, with_for_update=True)
-            if not flow:
-                return None
-            if flow.archived:
-                raise ValueError("Archived flows cannot be published")
-            if flow.draft_version != expected_version:
-                raise ValueError("Flow changed in another session. Reload before publishing.")
-            graph = FlowGraph.model_validate(flow.draft_graph).model_dump(mode="json")
-            checksum = graph_checksum(graph)
-            latest = await session.scalar(
-                select(DMFlowVersion)
-                .where(DMFlowVersion.flow_id == flow_id)
-                .order_by(DMFlowVersion.version.desc())
-                .limit(1)
-            )
-            if latest and latest.checksum == checksum:
-                flow.status = "published"
-                await session.commit()
-                return as_dict(latest)
-            version = DMFlowVersion(
-                flow_id=flow.id,
-                version=(latest.version + 1) if latest else 1,
-                graph=graph,
-                checksum=checksum,
-                published_by=published_by,
-            )
-            session.add(version)
-            flow.status = "published"
-            await session.commit()
-            await session.refresh(version)
-            return as_dict(version)
-
-    async def duplicate_dm_flow(self, flow_id: int, created_by: str) -> dict[str, Any] | None:
-        async with self.database.session_factory() as session:
-            source = await session.get(DMFlow, flow_id)
-            if not source:
-                return None
-            row = DMFlow(
-                name=f"{source.name} copy",
-                description=source.description,
-                draft_graph=json.loads(json.dumps(source.draft_graph)),
-                created_by=created_by,
-            )
-            session.add(row)
-            await session.commit()
-            await session.refresh(row)
-            return as_dict(row)
-
-    async def archive_dm_flow(self, flow_id: int, expected_version: int) -> dict[str, Any] | None:
-        async with self.database.session_factory() as session:
-            row = await session.get(DMFlow, flow_id, with_for_update=True)
-            if not row:
-                return None
-            if row.draft_version != expected_version:
-                raise ValueError("Flow changed in another session. Reload before archiving.")
-            row.archived = True
-            row.status = "archived"
-            row.draft_version += 1
-            await session.commit()
-            await session.refresh(row)
-            return as_dict(row)
-
     async def set_contact_consent(
         self,
         contact_id: int,
@@ -1236,9 +1508,16 @@ class CRMRepository:
         source: str | None,
         captured_at: datetime | None,
         evidence: dict[str, Any] | None = None,
-    ) -> None:
+        *,
+        expected_phone: str | None = None,
+    ) -> bool:
         async with self.database.session_factory() as session:
-            row = await session.get(ContactConsent, contact_id)
+            contact = await session.get(Contact, contact_id, with_for_update=True)
+            if contact is None:
+                return False
+            if expected_phone is not None and contact.phone != expected_phone:
+                raise ValueError("This contact's phone number changed. Reopen it before saving consent.")
+            row = await session.get(ContactConsent, contact_id, with_for_update=True)
             if row is None:
                 row = ContactConsent(contact_id=contact_id)
                 session.add(row)
@@ -1248,28 +1527,35 @@ class CRMRepository:
             row.revoked_at = datetime.now(UTC) if status == "opted_out" else None
             row.evidence = evidence or {}
             await session.commit()
+            return True
 
     async def list_recipient_lists(self) -> list[dict[str, Any]]:
         async with self.database.session_factory() as session:
             rows = (await session.scalars(select(RecipientList).order_by(RecipientList.name))).all()
+            entries = (await session.execute(
+                select(
+                    RecipientListMember.list_id, Contact.id, Contact.name, Contact.phone,
+                    ContactConsent.status, self._marketing_stopped().label("stopped"),
+                )
+                .join(Contact, Contact.id == RecipientListMember.contact_id)
+                .outerjoin(ContactConsent, ContactConsent.contact_id == Contact.id)
+                .order_by(Contact.name, Contact.id)
+            )).all()
+            members: dict[int, list[tuple]] = {}
+            for list_id, contact_id, name, phone, status, stopped in entries:
+                members.setdefault(list_id, []).append((contact_id, name, phone, status, stopped))
             results: list[dict[str, Any]] = []
             for row in rows:
                 item = as_dict(row)
-                item["recipient_count"] = len(await self._resolve_list_rows(session, row))
-                members = (
-                    await session.execute(
-                        select(Contact.id, Contact.name, Contact.phone, ContactConsent.status)
-                        .join(RecipientListMember, RecipientListMember.contact_id == Contact.id)
-                        .outerjoin(ContactConsent, ContactConsent.contact_id == Contact.id)
-                        .where(RecipientListMember.list_id == row.id)
-                        .order_by(Contact.name)
-                    )
-                ).all()
-                item["member_ids"] = [contact_id for contact_id, _, _, _ in members]
+                group = members.get(row.id, [])
+                item["recipient_count"] = sum(status == "opted_in" and not stopped for _, _, _, status, stopped in group)
+                if row.list_type != "static":
+                    item["recipient_count"] = len(await self._resolve_list_rows(session, row))
+                item["member_ids"] = [contact_id for contact_id, *_ in group]
                 item["unavailable_members"] = [
                     {"id": contact_id, "name": name, "phone": phone}
-                    for contact_id, name, phone, consent_status in members
-                    if consent_status != "opted_in"
+                    for contact_id, name, phone, status, stopped in group
+                    if status != "opted_in" or stopped
                 ]
                 results.append(item)
             return results
@@ -1284,8 +1570,9 @@ class CRMRepository:
             eligible_ids = set(
                 (
                     await session.scalars(
-                        select(ContactConsent.contact_id).where(
+                        select(ContactConsent.contact_id).join(Contact, Contact.id == ContactConsent.contact_id).where(
                             ContactConsent.contact_id.in_(unique_ids),
+                            ~self._marketing_stopped(),
                             ContactConsent.status == "opted_in",
                         )
                     )
@@ -1382,11 +1669,19 @@ class CRMRepository:
             row = await session.get(RecipientList, list_id)
             return await self._resolve_list_rows(session, row) if row else []
 
+    @staticmethod
+    def _marketing_stopped():
+        phone = case(
+            (Contact.phone.op("~")(r"^[6-9][0-9]{9}$"), func.concat("91", Contact.phone)),
+            else_=Contact.phone,
+        )
+        return select(WhatsAppMarketingStop.phone).where(WhatsAppMarketingStop.phone == phone).exists()
+
     async def _resolve_list_rows(self, session: Any, row: RecipientList) -> list[dict[str, Any]]:
         statement = (
             select(Contact, ContactConsent)
             .join(ContactConsent, ContactConsent.contact_id == Contact.id)
-            .where(ContactConsent.status == "opted_in")
+            .where(ContactConsent.status == "opted_in", ~self._marketing_stopped())
         )
         if row.list_type == "static":
             statement = statement.join(
@@ -1409,1112 +1704,45 @@ class CRMRepository:
             for contact, consent in records
         ]
 
-    async def create_campaign(
-        self, values: dict[str, Any], recipients: list[dict[str, Any]]
-    ) -> dict[str, Any]:
-        async with self.database.session_factory() as session:
-            key = values.get("idempotency_key")
-            if key:
-                existing = await session.scalar(
-                    select(Campaign).where(Campaign.idempotency_key == key)
-                )
-                if existing:
-                    if existing.request_hash != values.get("request_hash"):
-                        raise ValueError("Idempotency key was already used for another campaign")
-                    return as_dict(existing)
-            campaign = Campaign(**values, total_recipients=len(recipients))
-            session.add(campaign)
-            try:
-                await session.flush()
-            except IntegrityError as exc:
-                await session.rollback()
-                if key:
-                    existing = await session.scalar(
-                        select(Campaign).where(Campaign.idempotency_key == key)
-                    )
-                    if existing:
-                        if existing.request_hash != values.get("request_hash"):
-                            raise ValueError(
-                                "Idempotency key was already used for another campaign"
-                            ) from exc
-                        return as_dict(existing)
-                raise
-            seen: set[str] = set()
-            for source in recipients:
-                phone = str(source["phone"])
-                if phone in seen:
-                    continue
-                seen.add(phone)
-                if values["source_type"] == "list":
-                    contact = await session.get(Contact, int(source["contact_id"]))
-                    if contact is None or contact.phone != phone:
-                        raise ValueError(
-                            "Audience changed. Review the contacts and schedule again."
-                        )
-                    membership = await session.scalar(
-                        select(RecipientListMember.id).where(
-                            RecipientListMember.list_id == values["list_id"],
-                            RecipientListMember.contact_id == contact.id,
-                        )
-                    )
-                    consent = await session.get(ContactConsent, contact.id)
-                    if membership is None or consent is None or consent.status != "opted_in":
-                        raise ValueError(
-                            "Audience changed. Review the opted-in contacts and schedule again."
-                        )
-                    if not consent.source or not consent.captured_at:
-                        raise ValueError(
-                            "An audience contact has incomplete WhatsApp permission details. Update the contact before scheduling."
-                        )
-                    session.add(
-                        CampaignRecipient(
-                            campaign_id=campaign.id,
-                            contact_id=contact.id,
-                            phone=phone,
-                            name=str(source.get("name") or contact.name),
-                            variables=json.loads(
-                                json.dumps(source.get("variables") or {}, default=str)
-                            ),
-                            consent_source=consent.source,
-                            consent_captured_at=consent.captured_at,
-                            consent_evidence=dict(
-                                source.get("consent_evidence") or consent.evidence or {}
-                            ),
-                        )
-                    )
-                    continue
-                matches = (
-                    await session.scalars(
-                        select(Contact).where(Contact.phone.in_(phone_aliases(phone)))
-                    )
-                ).all()
-                for candidate in matches:
-                    prior_consent = await session.get(ContactConsent, candidate.id)
-                    if prior_consent and prior_consent.status == "opted_out":
-                        raise ValueError(
-                            "A recipient has opted out. Remove them before scheduling."
-                        )
-                contact = next(
-                    (item for item in matches if item.phone == phone),
-                    matches[0] if matches else None,
-                )
-                if contact is None:
-                    contact = Contact(
-                        name=str(source.get("name") or "WhatsApp contact"),
-                        phone=phone,
-                        email=source.get("email") or None,
-                        company=source.get("company") or None,
-                        city=source.get("city") or None,
-                        source=str(source.get("contact_source") or "campaign_import"),
-                    )
-                    session.add(contact)
-                    await session.flush()
-                consent = await session.get(ContactConsent, contact.id)
-                if consent is None:
-                    consent = ContactConsent(contact_id=contact.id)
-                    session.add(consent)
-                if consent.status == "opted_out":
-                    raise ValueError("A recipient has opted out. Remove them before scheduling.")
-                if consent.status != "opted_in":
-                    consent.status = "opted_in"
-                    consent.source = str(source["consent_source"])
-                    consent.captured_at = source["consent_captured_at"]
-                    consent.evidence = dict(source.get("consent_evidence") or {})
-                session.add(
-                    CampaignRecipient(
-                        campaign_id=campaign.id,
-                        contact_id=contact.id,
-                        phone=phone,
-                        name=str(source.get("name") or contact.name),
-                        variables=json.loads(
-                            json.dumps(source.get("variables") or {}, default=str)
-                        ),
-                        consent_source=str(source["consent_source"]),
-                        consent_captured_at=source["consent_captured_at"],
-                        consent_evidence=dict(source.get("consent_evidence") or {}),
-                    )
-                )
-            campaign.total_recipients = len(seen)
-            await session.commit()
-            await session.refresh(campaign)
-            return as_dict(campaign)
-
-    async def list_campaigns(self, include_archived: bool = False) -> list[dict[str, Any]]:
-        async with self.database.session_factory() as session:
-            statement = (
-                select(Campaign, MessageTemplate)
-                .join(MessageTemplate, MessageTemplate.id == Campaign.template_id)
-                .order_by(Campaign.created_at.desc())
-            )
-            if not include_archived:
-                statement = statement.where(Campaign.archived_at.is_(None))
-            rows = (await session.execute(statement)).all()
-            return [
-                {**as_dict(campaign), "template_name": template.name} for campaign, template in rows
-            ]
-
-    async def get_campaign(self, campaign_id: int) -> dict[str, Any] | None:
-        async with self.database.session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id)
-            if not campaign:
-                return None
-            result = as_dict(campaign)
-            template = await session.get(MessageTemplate, campaign.template_id)
-            result["template"] = as_dict(template) if template else None
-            if campaign.dm_flow_version_id:
-                version = await session.get(DMFlowVersion, campaign.dm_flow_version_id)
-                flow = await session.get(DMFlow, version.flow_id) if version else None
-                result["dm_flow"] = (
-                    {
-                        "id": flow.id,
-                        "name": flow.name,
-                        "version_id": version.id,
-                        "version": version.version,
-                    }
-                    if flow and version
-                    else None
-                )
-            else:
-                result["dm_flow"] = None
-            events = (
-                await session.scalars(
-                    select(CampaignEvent)
-                    .where(CampaignEvent.campaign_id == campaign_id)
-                    .order_by(CampaignEvent.id.desc())
-                )
-            ).all()
-            result["events"] = [as_dict(event) for event in events]
-            recipients = (
-                await session.scalars(
-                    select(CampaignRecipient)
-                    .where(CampaignRecipient.campaign_id == campaign_id)
-                    .order_by(CampaignRecipient.id)
-                )
-            ).all()
-            result["recipients"] = [as_dict(row) for row in recipients]
-            runs = (
-                await session.scalars(
-                    select(CampaignRun)
-                    .where(CampaignRun.campaign_id == campaign_id)
-                    .order_by(CampaignRun.run_number.desc())
-                )
-            ).all()
-            result["runs"] = [as_dict(row) for row in runs]
-            if runs:
-                deliveries = (
-                    await session.execute(
-                        select(CampaignDelivery, CampaignRecipient)
-                        .join(
-                            CampaignRecipient, CampaignRecipient.id == CampaignDelivery.recipient_id
-                        )
-                        .where(CampaignDelivery.run_id == runs[0].id)
-                        .order_by(CampaignDelivery.id)
-                    )
-                ).all()
-                result["deliveries"] = [
-                    {**as_dict(delivery), "phone": recipient.phone, "name": recipient.name}
-                    for delivery, recipient in deliveries
-                ]
-            else:
-                result["deliveries"] = []
-            return result
-
-    async def set_campaign_status(
-        self, campaign_id: int, action: str, actor: str
-    ) -> dict[str, Any] | None:
-        transitions = {
-            "pause": ({"scheduled", "running"}, "paused"),
-            "resume": ({"paused"}, "scheduled"),
-            "cancel": ({"scheduled", "running", "paused"}, "cancelled"),
-        }
-        allowed, target = transitions[action]
-        async with self.database.session_factory() as session:
-            row = await session.get(Campaign, campaign_id, with_for_update=True)
-            if not row:
-                return None
-            if row.archived_at:
-                raise ValueError("Archived campaigns cannot be changed")
-            if row.status not in allowed:
-                raise ValueError(f"Campaign cannot {action} from {row.status}")
-            old_status = row.status
-            row.status = target
-            if action == "resume" and row.scheduled_at < datetime.now(UTC):
-                row.scheduled_at = datetime.now(UTC)
-            session.add(
-                CampaignEvent(
-                    campaign_id=row.id,
-                    action=action,
-                    actor=actor,
-                    old_status=old_status,
-                    new_status=target,
-                )
-            )
-            await session.commit()
-            await session.refresh(row)
-            return as_dict(row)
-
-    async def retry_failed_campaign(self, campaign_id: int, created_by: str) -> dict[str, Any]:
-        async with self.database.session_factory() as session:
-            original = await session.get(Campaign, campaign_id, with_for_update=True)
-            if not original:
-                raise ValueError("Campaign not found")
-            if original.archived_at:
-                raise ValueError("Archived campaigns cannot be retried")
-            if original.source_type == "retry" and original.retry_of_run_id is None:
-                raise ValueError("Retry history is unavailable. Verify delivery before sending again.")
-            last_run = await session.scalar(
-                select(CampaignRun)
-                .where(CampaignRun.campaign_id == campaign_id)
-                .order_by(CampaignRun.run_number.desc())
-                .limit(1)
-                .with_for_update()
-            )
-            if not last_run:
-                raise ValueError("Campaign has not run yet")
-            if last_run.status in {"running", "paused", "scheduled"} or not last_run.finished_at:
-                raise ValueError("Wait for the campaign run to finish before retrying")
-            existing_retry = await session.scalar(
-                select(Campaign).where(Campaign.retry_of_run_id == last_run.id)
-            )
-            if existing_retry:
-                return as_dict(existing_retry)
-            rows = (await session.execute(
-                select(CampaignRecipient, CampaignDelivery)
-                .join(CampaignDelivery, CampaignDelivery.recipient_id == CampaignRecipient.id)
-                .where(
-                    CampaignDelivery.run_id == last_run.id,
-                    CampaignDelivery.status == "failed",
-                )
-            )).all()
-            failed = [(recipient, delivery) for recipient, delivery in rows if _retryable_delivery(delivery)]
-            if not failed:
-                raise ValueError("There are no eligible failed deliveries to retry")
-            now = datetime.now(UTC)
-            cooldown = _cooldown_until(await session.get(AppSetting, THROTTLE_SETTING))
-            latest_failure = max(delivery.updated_at for _, delivery in failed)
-            scheduled_at = max(
-                now, cooldown or now, original.throttled_until or now,
-                latest_failure + timedelta(minutes=RETRY_BACKOFF_MINUTES[0]),
-            )
-            if any(_rate_limited_delivery(delivery) for _, delivery in failed):
-                # Also cover old runs whose rate limit predated the shared cooldown.
-                level = min(
-                    len(await self._retry_run_ids(session, original.retry_of_run_id)),
-                    len(RETRY_BACKOFF_MINUTES) - 1,
-                )
-                scheduled_at = max(
-                    scheduled_at,
-                    latest_failure + timedelta(minutes=RETRY_BACKOFF_MINUTES[level]),
-                )
-            retry = Campaign(
-                name=f"{original.name} — retry",
-                template_id=original.template_id,
-                asset_id=original.asset_id,
-                dm_flow_version_id=original.dm_flow_version_id,
-                source_type="retry",
-                schedule_type="once",
-                scheduled_at=scheduled_at,
-                timezone=original.timezone,
-                status="scheduled",
-                parameter_mapping=original.parameter_mapping,
-                throttle_seconds=max(CAMPAIGN_RETRY_SEND_DELAY, original.throttle_seconds),
-                total_recipients=len(failed),
-                created_by=created_by,
-                retry_of_run_id=last_run.id,
-            )
-            session.add(retry)
-            await session.flush()
-            for source, _ in failed:
-                session.add(
-                    CampaignRecipient(
-                        campaign_id=retry.id,
-                        contact_id=source.contact_id,
-                        phone=source.phone,
-                        name=source.name,
-                        variables=source.variables,
-                        consent_source=source.consent_source,
-                        consent_captured_at=source.consent_captured_at,
-                        consent_evidence=source.consent_evidence,
-                    )
-                )
-            await session.commit()
-            await session.refresh(retry)
-            return as_dict(retry)
-
-    async def _retry_run_ids(self, session: Any, source_run_id: int | None) -> list[int]:
-        if source_run_id is None:
-            return []
-        ancestors = select(CampaignRun.id).where(CampaignRun.id == source_run_id).cte(recursive=True)
-        ancestors = ancestors.union(
-            select(Campaign.retry_of_run_id)
-            .join(CampaignRun, CampaignRun.campaign_id == Campaign.id)
-            .join(ancestors, CampaignRun.id == ancestors.c.id)
-            .where(Campaign.retry_of_run_id.is_not(None))
-        )
-        return list(await session.scalars(select(ancestors.c.id)))
-
-    async def reserve_campaign_retry(
-        self, source_run_id: int, delivery_id: int, phone: str
-    ) -> bool:
-        async with self.database.session_factory() as session:
-            run_ids = await self._retry_run_ids(session, source_run_id)
-            rows = (await session.scalars(
-                select(CampaignDelivery)
-                .join(CampaignRecipient, CampaignRecipient.id == CampaignDelivery.recipient_id)
-                .where(CampaignDelivery.run_id.in_(run_ids), CampaignRecipient.phone == phone)
-                .order_by(CampaignDelivery.id)
-                .with_for_update(of=CampaignDelivery)
-            )).all()
-            eligible = bool(rows) and all(_retryable_delivery(row) for row in rows)
-            reservation = await session.scalar(
-                update(CampaignDelivery)
-                .where(CampaignDelivery.id == delivery_id, CampaignDelivery.status == "pending")
-                .values(
-                    status="sending" if eligible else "skipped",
-                    error=None if eligible else "Previous delivery status makes this retry ineligible",
-                )
-                .returning(CampaignDelivery.id)
-            )
-            await session.commit()
-            return eligible and reservation is not None
-
-    async def archive_campaign(
-        self, campaign_id: int, confirm_name: str, actor: str
-    ) -> dict[str, Any] | None:
-        async with self.database.session_factory() as session:
-            row = await session.get(Campaign, campaign_id, with_for_update=True)
-            if not row:
-                return None
-            if confirm_name.strip() != row.name:
-                raise ValueError("Campaign name confirmation does not match")
-            if row.archived_at:
-                return as_dict(row)
-            if row.status in {"scheduled", "running", "paused"}:
-                raise ValueError("Cancel this campaign before archiving it")
-            active_execution = await session.scalar(
-                select(DMFlowExecution.id)
-                .where(
-                    DMFlowExecution.campaign_id == campaign_id,
-                    DMFlowExecution.status.in_(
-                        [
-                            "running",
-                            "waiting_reply",
-                            "waiting_delay",
-                            "processing_reply",
-                            "processing_start",
-                            "processing_delay",
-                            "processing_timeout",
-                        ]
-                    ),
-                )
-                .limit(1)
-            )
-            if active_execution:
-                raise ValueError("This campaign still has an active DM flow execution")
-            row.archived_at = datetime.now(UTC)
-            row.archived_by = actor
-            session.add(
-                CampaignEvent(
-                    campaign_id=row.id,
-                    action="archive",
-                    actor=actor,
-                    old_status=row.status,
-                    new_status=row.status,
-                    details={"archived": True},
-                )
-            )
-            await session.commit()
-            await session.refresh(row)
-            return as_dict(row)
-
-    async def claim_due_campaign(self) -> dict[str, Any] | None:
-        async with self.database.session_factory() as session:
-            now = datetime.now(UTC)
-            cooldown = _cooldown_until(await session.get(AppSetting, THROTTLE_SETTING))
-            if cooldown and cooldown > now:
-                return None
-            campaign = await session.scalar(
-                select(Campaign)
-                .where(
-                    Campaign.status == "scheduled",
-                    Campaign.scheduled_at <= now,
-                    or_(Campaign.throttled_until.is_(None), Campaign.throttled_until <= now),
-                )
-                .order_by(Campaign.scheduled_at)
-                .with_for_update(skip_locked=True)
-                .limit(1)
-            )
-            if not campaign:
-                return None
-            paused_run = await session.scalar(
-                select(CampaignRun)
-                .where(CampaignRun.campaign_id == campaign.id, CampaignRun.status == "paused")
-                .order_by(CampaignRun.run_number.desc())
-                .limit(1)
-            )
-            if paused_run:
-                campaign.status = "running"
-                paused_run.status = "running"
-                await session.commit()
-                campaign_id, run_id = campaign.id, paused_run.id
-                return await self._campaign_workload(campaign_id, run_id)
-            campaign.status = "running"
-            run_number = (
-                await session.scalar(
-                    select(func.coalesce(func.max(CampaignRun.run_number), 0)).where(
-                        CampaignRun.campaign_id == campaign.id
-                    )
-                )
-            ) + 1
-            run = CampaignRun(
-                campaign_id=campaign.id,
-                run_number=run_number,
-                scheduled_for=campaign.scheduled_at,
-            )
-            session.add(run)
-            await session.flush()
-            recipients = (
-                await session.scalars(
-                    select(CampaignRecipient).where(CampaignRecipient.campaign_id == campaign.id)
-                )
-            ).all()
-            for recipient in recipients:
-                session.add(CampaignDelivery(run_id=run.id, recipient_id=recipient.id))
-            await session.commit()
-            campaign_id, run_id = campaign.id, run.id
-        return await self._campaign_workload(campaign_id, run_id)
-
-    async def recover_stalled_campaigns(self) -> None:
-        # A process can disappear after sending but before recording a response.
-        # Mark pending items for review instead of automatically resending them.
-        cutoff = datetime.now(UTC) - timedelta(minutes=10)
-        async with self.database.session_factory() as session:
-            campaigns = (
-                await session.scalars(
-                    select(Campaign)
-                    .where(
-                        Campaign.status == "running",
-                        Campaign.updated_at < cutoff,
-                    )
-                    .with_for_update(skip_locked=True)
-                )
-            ).all()
-            for campaign in campaigns:
-                run = await session.scalar(
-                    select(CampaignRun)
-                    .where(
-                        CampaignRun.campaign_id == campaign.id,
-                        CampaignRun.status == "running",
-                    )
-                    .order_by(CampaignRun.run_number.desc())
-                    .limit(1)
-                )
-                campaign.status = "failed"
-                if run:
-                    run.status = "failed"
-                    run.finished_at = datetime.now(UTC)
-                    await session.execute(
-                        update(CampaignDelivery)
-                        .where(
-                            CampaignDelivery.run_id == run.id,
-                            CampaignDelivery.status.in_(("pending", "sending")),
-                        )
-                        .values(
-                            status="uncertain",
-                            error="Interrupted after work began; verify delivery with Meta before retrying.",
-                        )
-                    )
-                await session.flush()
-                await self._refresh_campaign_counts(session, campaign.id)
-            await session.commit()
-
-    async def _campaign_workload(self, campaign_id: int, run_id: int) -> dict[str, Any]:
-        async with self.database.session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id, with_for_update=True)
-            run = await session.get(CampaignRun, run_id)
-            template = await session.get(MessageTemplate, campaign.template_id)
-            asset = await session.get(MediaAsset, campaign.asset_id) if campaign.asset_id else None
-            rows = (
-                await session.execute(
-                    select(CampaignDelivery, CampaignRecipient)
-                    .join(CampaignRecipient, CampaignRecipient.id == CampaignDelivery.recipient_id)
-                    .where(CampaignDelivery.run_id == run_id, CampaignDelivery.status == "pending")
-                    .order_by(CampaignDelivery.id)
-                )
-            ).all()
-            return {
-                "campaign": as_dict(campaign),
-                "run": as_dict(run),
-                "template": as_dict(template),
-                "asset": as_dict(asset) if asset else None,
-                "deliveries": [
-                    {
-                        "delivery_id": delivery.id,
-                        "contact_id": recipient.contact_id,
-                        "phone": recipient.phone,
-                        "variables": recipient.variables,
-                    }
-                    for delivery, recipient in rows
-                ],
-            }
-
-    async def campaign_status(self, campaign_id: int) -> str:
-        async with self.database.session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id)
-            if not campaign:
-                return "missing"
-            if campaign.status in {"cancelled", "paused"}:
-                return str(campaign.status)
-            now = datetime.now(UTC)
-            cooldown = _cooldown_until(await session.get(AppSetting, THROTTLE_SETTING))
-            if cooldown and cooldown > now or campaign.throttled_until and campaign.throttled_until > now:
-                return "throttled"
-            return str(campaign.status)
-
     async def contact_opted_in(self, contact_id: int | None, phone: str) -> bool:
         if contact_id is None:
             return False
         async with self.database.session_factory() as session:
-            consent = await session.get(ContactConsent, contact_id)
-            if not consent or consent.status != "opted_in":
-                return False
-            opted_out = await session.scalar(
-                select(Contact.id)
-                .join(
-                    ContactConsent,
-                    ContactConsent.contact_id == Contact.id,
-                )
-                .where(
-                    Contact.phone.in_(phone_aliases(phone)), ContactConsent.status == "opted_out"
-                )
-                .limit(1)
-            )
-            return opted_out is None
+            contact = await session.get(Contact, contact_id)
+            return await self._contact_opted_in(session, contact, phone)
 
-    async def mark_campaign_delivery(
-        self,
-        delivery_id: int,
-        status: str,
-        *,
-        wa_message_id: str | None = None,
-        parameters: list[str] | None = None,
-        error: str | None = None,
-        meta_error_code: int | None = None,
-    ) -> None:
-        async with self.database.session_factory() as session:
-            row = await session.get(CampaignDelivery, delivery_id)
-            if not row:
-                return
-            run = await session.get(CampaignRun, row.run_id)
-            if run:
-                await session.get(Campaign, run.campaign_id, with_for_update=True)
-            row = await session.get(
-                CampaignDelivery, delivery_id, with_for_update=True, populate_existing=True
-            )
-            if not row:
-                return
-            # A successful acceptance commit may have completed even if its caller
-            # lost the database response. Never downgrade that durable result.
-            if row.status not in {"pending", "sending"}:
-                if status == "accepted" and row.wa_message_id == wa_message_id:
-                    row.rendered_parameters = parameters or []
-                    row.attempts += 1
-                    await session.commit()
-                return
-            row.status = status
-            row.wa_message_id = wa_message_id
-            row.rendered_parameters = parameters or []
-            row.error = error
-            row.meta_error_code = meta_error_code
-            row.attempts += 1
-            if status == "accepted":
-                row.accepted_at = datetime.now(UTC)
-            if run:
-                await self._refresh_campaign_counts(session, run.campaign_id)
-            await session.commit()
+    async def record_whatsapp_marketing_stop(self, phone: str, occurred_at: datetime) -> None:
+        async with self.database.session_factory() as session, session.begin():
+            # The same per-number lock is used by send reservations.
+            await lock_message_receipt(session, f"marketing:{phone}")
+            statement = pg_insert(WhatsAppMarketingStop).values(phone=phone, stopped_at=occurred_at)
+            await session.execute(statement.on_conflict_do_update(
+                index_elements=[WhatsAppMarketingStop.phone],
+                set_={"stopped_at": func.greatest(
+                    WhatsAppMarketingStop.stopped_at, statement.excluded.stopped_at
+                )},
+            ))
 
-    async def _refresh_campaign_counts(self, session: Any, campaign_id: int) -> None:
-        campaign = await session.get(Campaign, campaign_id)
-        if not campaign:
-            return
-        latest_run = await session.scalar(
-            select(CampaignRun.id)
-            .where(CampaignRun.campaign_id == campaign_id)
-            .order_by(CampaignRun.run_number.desc())
-            .limit(1)
+    async def _contact_opted_in(
+        self, session: Any, contact: Contact | None, phone: str, *, lock: bool = False
+    ) -> bool:
+        if not contact or contact.phone not in phone_aliases(phone):
+            return False
+        canonical = f"91{phone}" if len(phone) == 10 and phone[0] in "6789" else phone
+        if lock:
+            await lock_message_receipt(session, f"marketing:{canonical}")
+        if await session.get(WhatsAppMarketingStop, canonical):
+            return False
+        statement = (
+            select(ContactConsent)
+            .join(Contact, Contact.id == ContactConsent.contact_id)
+            .where(Contact.phone.in_(phone_aliases(phone)))
+            .order_by(ContactConsent.contact_id)
         )
-        statuses = (
-            await session.execute(
-                select(CampaignDelivery.status, func.count(CampaignDelivery.id))
-                .join(CampaignRun, CampaignRun.id == CampaignDelivery.run_id)
-                .where(CampaignRun.id == latest_run)
-                .group_by(CampaignDelivery.status)
-            )
-        ).all()
-        counts = dict(statuses)
-        campaign.sent_count = sum(
-            counts.get(value, 0) for value in ("accepted", "sent", "delivered", "read")
+        if lock:
+            statement = statement.with_for_update(of=ContactConsent)
+        consents = list(await session.scalars(statement))
+        return (
+            any(item.contact_id == contact.id and item.status == "opted_in" for item in consents)
+            and all(item.status != "opted_out" for item in consents)
         )
-        campaign.failed_count = counts.get("failed", 0)
-        campaign.uncertain_count = counts.get("uncertain", 0)
-        campaign.delivered_count = counts.get("delivered", 0) + counts.get("read", 0)
-        campaign.read_count = counts.get("read", 0)
-
-    async def finish_campaign_run(self, campaign_id: int, run_id: int) -> None:
-        async with self.database.session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id, with_for_update=True)
-            run = await session.get(CampaignRun, run_id)
-            if not campaign or not run:
-                return
-            counts = dict(
-                (
-                    await session.execute(
-                        select(CampaignDelivery.status, func.count(CampaignDelivery.id))
-                        .where(CampaignDelivery.run_id == run_id)
-                        .group_by(CampaignDelivery.status)
-                    )
-                ).all()
-            )
-            failed = counts.get("failed", 0)
-            uncertain = counts.get("uncertain", 0)
-            total = sum(counts.values())
-            if uncertain:
-                outcome = "needs_review"
-            elif total and failed == total:
-                outcome = "failed"
-            elif failed:
-                outcome = "completed_with_failures"
-            else:
-                outcome = "completed"
-            interrupted_status = (
-                campaign.status if campaign.status in {"cancelled", "paused"} else None
-            )
-            run.status = interrupted_status or outcome
-            run.finished_at = datetime.now(UTC)
-            run.sent_count = sum(
-                counts.get(value, 0) for value in ("accepted", "sent", "delivered", "read")
-            )
-            run.failed_count = counts.get("failed", 0)
-            campaign.last_run_at = run.finished_at
-            await self._refresh_campaign_counts(session, campaign_id)
-            if interrupted_status:
-                pass
-            elif campaign.schedule_type == "once":
-                campaign.status = outcome
-                campaign.completed_at = run.finished_at
-            else:
-                increment = timedelta(days=1 if campaign.schedule_type == "daily" else 7)
-                next_at = campaign.scheduled_at + increment
-                while next_at <= datetime.now(UTC):
-                    next_at += increment
-                campaign.scheduled_at = next_at
-                campaign.status = "scheduled"
-            await session.commit()
-
-    async def fail_campaign_run(
-        self,
-        campaign_id: int,
-        run_id: int,
-        error: str,
-        *,
-        pending_status: str = "failed",
-    ) -> None:
-        async with self.database.session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id, with_for_update=True)
-            run = await session.get(CampaignRun, run_id)
-            interrupted = bool(campaign and campaign.status in {"cancelled", "paused"})
-            if campaign and not interrupted:
-                campaign.status = "failed"
-            if run:
-                run.status = campaign.status if interrupted and campaign else "failed"
-                run.finished_at = datetime.now(UTC)
-                await session.execute(
-                    update(CampaignDelivery)
-                    .where(
-                        CampaignDelivery.run_id == run_id,
-                        CampaignDelivery.status.in_(("pending", "sending"))
-                        if pending_status == "uncertain"
-                        else CampaignDelivery.status == "pending",
-                    )
-                    .values(status=pending_status, error=error)
-                )
-            await session.flush()
-            await self._refresh_campaign_counts(session, campaign_id)
-            await session.commit()
-
-    async def interrupt_campaign_run(self, campaign_id: int, run_id: int, status: str) -> None:
-        async with self.database.session_factory() as session:
-            run = await session.get(CampaignRun, run_id)
-            if run:
-                run.status = status
-                run.finished_at = datetime.now(UTC)
-            await session.commit()
-
-    # -- DM flow executions --------------------------------------------
-
-    async def create_dm_flow_execution(
-        self, delivery_id: int, root_wa_message_id: str
-    ) -> dict[str, Any] | None:
-        if not root_wa_message_id:
-            raise ValueError("Meta did not return a message ID for the flow execution")
-        async with self.database.session_factory() as session:
-            existing = await session.scalar(
-                select(DMFlowExecution).where(DMFlowExecution.campaign_delivery_id == delivery_id)
-            )
-            if existing:
-                return as_dict(existing)
-            record = await session.execute(
-                select(CampaignDelivery, CampaignRun, Campaign, CampaignRecipient)
-                .join(CampaignRun, CampaignRun.id == CampaignDelivery.run_id)
-                .join(Campaign, Campaign.id == CampaignRun.campaign_id)
-                .join(CampaignRecipient, CampaignRecipient.id == CampaignDelivery.recipient_id)
-                .where(CampaignDelivery.id == delivery_id)
-                .with_for_update(of=Campaign)
-            )
-            row = record.first()
-            if not row:
-                raise ValueError("Campaign delivery was not found")
-            delivery, _run, campaign, recipient = row
-            if campaign.archived_at:
-                raise ValueError("Archived campaigns cannot start DM flow executions")
-            if not campaign.dm_flow_version_id:
-                return None
-            if delivery.status not in {"accepted", "sent", "delivered", "read"}:
-                raise ValueError("A flow can start only after Meta accepts the campaign message")
-            version = await session.get(DMFlowVersion, campaign.dm_flow_version_id)
-            if not version:
-                raise ValueError("The campaign flow version no longer exists")
-            nodes, _outgoing = graph_indexes(version.graph)
-            start = next((node for node in nodes.values() if node["type"] == "start"), None)
-            if not start:
-                raise ValueError("The published flow has no campaign entry")
-            conversation = await session.scalar(
-                select(Conversation).where(Conversation.phone.in_(phone_aliases(recipient.phone)))
-            )
-            variables = json.loads(json.dumps(recipient.variables or {}, default=str))
-            variables.update(
-                {
-                    "phone": recipient.phone,
-                    "name": recipient.name or variables.get("name", ""),
-                    "campaign_id": campaign.id,
-                    "campaign_name": campaign.name,
-                }
-            )
-            execution = DMFlowExecution(
-                flow_version_id=version.id,
-                campaign_id=campaign.id,
-                campaign_delivery_id=delivery.id,
-                conversation_id=conversation.id if conversation else None,
-                phone=recipient.phone,
-                root_wa_message_id=root_wa_message_id,
-                current_node_id=start["id"],
-                status="processing_start",
-                variables=variables,
-                wake_at=datetime.now(UTC) + timedelta(minutes=1),
-            )
-            session.add(execution)
-            try:
-                await session.flush()
-                session.add(
-                    DMFlowExecutionEvent(
-                        execution_id=execution.id,
-                        event_type="execution_started",
-                        node_id=start["id"],
-                        details={"campaign_delivery_id": delivery.id},
-                    )
-                )
-                await session.commit()
-            except IntegrityError:
-                # Immediate delivery handling and recovery can discover the same
-                # accepted delivery concurrently. The unique delivery constraint
-                # elects one execution; all callers should receive that winner.
-                await session.rollback()
-                existing = await session.scalar(
-                    select(DMFlowExecution).where(
-                        DMFlowExecution.campaign_delivery_id == delivery_id
-                    )
-                )
-                if existing:
-                    return as_dict(existing)
-                raise
-            await session.refresh(execution)
-            return as_dict(execution)
-
-    async def next_missing_dm_flow_execution(self) -> dict[str, Any] | None:
-        async with self.database.session_factory() as session:
-            row = (
-                await session.execute(
-                    select(CampaignDelivery.id, CampaignDelivery.wa_message_id)
-                    .join(CampaignRun, CampaignRun.id == CampaignDelivery.run_id)
-                    .join(Campaign, Campaign.id == CampaignRun.campaign_id)
-                    .outerjoin(
-                        DMFlowExecution,
-                        DMFlowExecution.campaign_delivery_id == CampaignDelivery.id,
-                    )
-                    .where(
-                        Campaign.dm_flow_version_id.is_not(None),
-                        CampaignDelivery.status.in_({"accepted", "sent", "delivered", "read"}),
-                        CampaignDelivery.wa_message_id.is_not(None),
-                        DMFlowExecution.id.is_(None),
-                    )
-                    .order_by(CampaignDelivery.id)
-                    .limit(1)
-                )
-            ).first()
-            if not row:
-                return None
-            delivery_id, wa_message_id = row
-            return {"delivery_id": delivery_id, "wa_message_id": wa_message_id}
-
-    async def get_dm_flow_execution(self, execution_id: int) -> dict[str, Any] | None:
-        async with self.database.session_factory() as session:
-            execution = await session.get(DMFlowExecution, execution_id)
-            if not execution:
-                return None
-            version = await session.get(DMFlowVersion, execution.flow_version_id)
-            flow = await session.get(DMFlow, version.flow_id) if version else None
-            item = as_dict(execution)
-            item["graph"] = version.graph if version else None
-            item["flow_name"] = flow.name if flow else "Deleted flow"
-            item["flow_version"] = version.version if version else None
-            return item
-
-    async def list_dm_flow_executions(
-        self, flow_id: int | None = None, limit: int = 100
-    ) -> list[dict[str, Any]]:
-        async with self.database.session_factory() as session:
-            statement = (
-                select(DMFlowExecution, DMFlowVersion, DMFlow)
-                .join(DMFlowVersion, DMFlowVersion.id == DMFlowExecution.flow_version_id)
-                .join(DMFlow, DMFlow.id == DMFlowVersion.flow_id)
-                .order_by(DMFlowExecution.created_at.desc())
-                .limit(min(max(limit, 1), 500))
-            )
-            if flow_id is not None:
-                statement = statement.where(DMFlow.id == flow_id)
-            rows = (await session.execute(statement)).all()
-            return [
-                {
-                    **as_dict(execution),
-                    "flow_name": flow.name,
-                    "flow_version": version.version,
-                }
-                for execution, version, flow in rows
-            ]
-
-    async def dm_flow_execution_events(self, execution_id: int) -> list[dict[str, Any]]:
-        async with self.database.session_factory() as session:
-            rows = (
-                await session.scalars(
-                    select(DMFlowExecutionEvent)
-                    .where(DMFlowExecutionEvent.execution_id == execution_id)
-                    .order_by(DMFlowExecutionEvent.id)
-                )
-            ).all()
-            return [as_dict(row) for row in rows]
-
-    async def claim_dm_flow_inbound(
-        self,
-        phone: str,
-        inbound_message_id: str,
-        *,
-        context_message_id: str | None = None,
-        execution_id: int | None = None,
-        conversation_id: int | None = None,
-        text: str = "",
-        payload: str | None = None,
-    ) -> dict[str, Any] | None:
-        async with self.database.session_factory() as session:
-            already_claimed = await session.scalar(
-                select(DMFlowExecution.id).where(
-                    DMFlowExecution.last_inbound_message_id == inbound_message_id
-                )
-            )
-            if already_claimed is not None:
-                return None
-            if context_message_id and execution_id is None:
-                execution_id = await session.scalar(
-                    select(DMFlowExecution.id).where(
-                        DMFlowExecution.root_wa_message_id == context_message_id
-                    )
-                )
-                if execution_id is None:
-                    context_message = await session.scalar(
-                        select(Message).where(
-                            Message.wa_message_id == context_message_id,
-                            Message.sender == "dm_flow",
-                        )
-                    )
-                    metadata = context_message.metadata_json if context_message else {}
-                    candidate = (metadata or {}).get("dm_flow_execution_id")
-                    execution_id = int(candidate) if str(candidate or "").isdigit() else None
-                if execution_id is None:
-                    return None
-            statement = select(DMFlowExecution).where(
-                DMFlowExecution.status == "waiting_reply",
-                DMFlowExecution.phone.in_(phone_aliases(phone)),
-            )
-            if execution_id is not None:
-                statement = statement.where(DMFlowExecution.id == execution_id)
-            else:
-                statement = statement.order_by(DMFlowExecution.updated_at.desc()).limit(1)
-            execution = await session.scalar(statement.with_for_update())
-            if not execution:
-                return None
-            if execution.last_inbound_message_id == inbound_message_id:
-                return None
-            variables = dict(execution.variables or {})
-            variables["_pending_inbound"] = {"text": text, "payload": payload}
-            execution.variables = variables
-            execution.status = "processing_reply"
-            execution.wake_at = datetime.now(UTC) + timedelta(minutes=1)
-            execution.last_inbound_message_id = inbound_message_id
-            if conversation_id:
-                execution.conversation_id = conversation_id
-            session.add(
-                DMFlowExecutionEvent(
-                    execution_id=execution.id,
-                    event_type="inbound_claimed",
-                    node_id=execution.current_node_id,
-                    details={
-                        "message_id": inbound_message_id,
-                        "context_message_id": context_message_id,
-                    },
-                )
-            )
-            try:
-                await session.commit()
-            except IntegrityError:
-                await session.rollback()
-                duplicate_claim = await session.scalar(
-                    select(DMFlowExecution.id).where(
-                        DMFlowExecution.last_inbound_message_id == inbound_message_id
-                    )
-                )
-                if duplicate_claim is not None:
-                    return None
-                raise
-            return await self.get_dm_flow_execution(execution.id)
-
-    async def claim_due_dm_flow_execution(self) -> dict[str, Any] | None:
-        async with self.database.session_factory() as session:
-            execution = await session.scalar(
-                select(DMFlowExecution)
-                .where(
-                    DMFlowExecution.status.in_(
-                        {
-                            "waiting_delay",
-                            "waiting_reply",
-                            "processing_start",
-                            "processing_reply",
-                            "processing_delay",
-                            "processing_timeout",
-                        }
-                    ),
-                    DMFlowExecution.wake_at.is_not(None),
-                    DMFlowExecution.wake_at <= datetime.now(UTC),
-                )
-                .order_by(DMFlowExecution.wake_at)
-                .with_for_update(skip_locked=True)
-                .limit(1)
-            )
-            if not execution:
-                return None
-            previous_status = execution.status
-            resumed_from = {
-                "processing_delay": "waiting_delay",
-                "processing_timeout": "waiting_reply",
-            }.get(previous_status, previous_status)
-            execution.status = {
-                "waiting_delay": "processing_delay",
-                "waiting_reply": "processing_timeout",
-            }.get(previous_status, previous_status)
-            execution.wake_at = datetime.now(UTC) + timedelta(minutes=1)
-            session.add(
-                DMFlowExecutionEvent(
-                    execution_id=execution.id,
-                    event_type="execution_claimed",
-                    node_id=execution.current_node_id,
-                    details={"resumed_from": resumed_from},
-                )
-            )
-            await session.commit()
-            item = await self.get_dm_flow_execution(execution.id)
-            if item:
-                item["resumed_from"] = resumed_from
-            return item
-
-    async def set_dm_flow_execution_state(
-        self,
-        execution_id: int,
-        *,
-        current_node_id: str | None = None,
-        status: str | None = None,
-        variables: dict[str, Any] | None = None,
-        wake_at: datetime | None = None,
-        error: str | None = None,
-        event_type: str | None = None,
-        details: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        async with self.database.session_factory() as session:
-            execution = await session.get(DMFlowExecution, execution_id, with_for_update=True)
-            if not execution:
-                return None
-            if current_node_id is not None:
-                execution.current_node_id = current_node_id
-            if status is not None:
-                execution.status = status
-            if variables is not None:
-                execution.variables = json.loads(json.dumps(variables, default=str))
-            execution.wake_at = wake_at
-            execution.error = error
-            if status in {"completed", "expired", "failed", "cancelled", "handed_off"}:
-                execution.completed_at = datetime.now(UTC)
-            if event_type:
-                session.add(
-                    DMFlowExecutionEvent(
-                        execution_id=execution.id,
-                        event_type=event_type,
-                        node_id=current_node_id or execution.current_node_id,
-                        details=json.loads(json.dumps(details or {}, default=str)),
-                    )
-                )
-            await session.commit()
-            await session.refresh(execution)
-            return as_dict(execution)
-
-    async def bind_dm_flow_conversation(self, execution_id: int, conversation_id: int) -> None:
-        async with self.database.session_factory() as session:
-            execution = await session.get(DMFlowExecution, execution_id)
-            if execution:
-                execution.conversation_id = conversation_id
-                await session.commit()
-
-    async def add_dm_flow_execution_event(
-        self,
-        execution_id: int,
-        event_type: str,
-        *,
-        node_id: str | None = None,
-        details: dict[str, Any] | None = None,
-    ) -> None:
-        async with self.database.session_factory() as session:
-            session.add(
-                DMFlowExecutionEvent(
-                    execution_id=execution_id,
-                    event_type=event_type,
-                    node_id=node_id,
-                    details=json.loads(json.dumps(details or {}, default=str)),
-                )
-            )
-            await session.commit()
-
-    async def update_contact_from_flow(self, phone: str, field: str, value: str) -> None:
-        async with self.database.session_factory() as session:
-            contact = await session.scalar(
-                select(Contact).where(Contact.phone.in_(phone_aliases(phone))).limit(1)
-            )
-            if not contact:
-                raise ValueError("Flow contact was not found")
-            setattr(contact, field, value or None)
-            await session.commit()

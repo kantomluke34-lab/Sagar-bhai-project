@@ -11,9 +11,9 @@ const Dashboard = lazy(() => import('./pages/Dashboard'))
 const DmFlows = lazy(() => import('./pages/DmFlows'))
 const Login = lazy(() => import('./pages/Login'))
 const Meetings = lazy(() => import('./pages/Meetings'))
+const Pipeline = lazy(() => import('./pages/Pipeline'))
 const Settings = lazy(() => import('./pages/Settings'))
 const Templates = lazy(() => import('./pages/Templates'))
-const Waba = lazy(() => import('./pages/Waba'))
 const WebhookStatus = lazy(() => import('./pages/WebhookStatus'))
 
 function Protected() {
@@ -34,15 +34,16 @@ export default function App() {
             <Route element={<Protected />}>
               <Route element={<Layout />}>
                 <Route index element={<Dashboard />} />
+                <Route path="/pipeline" element={<Pipeline />} />
                 <Route path="/conversations" element={<Conversations />} />
                 <Route path="/campaigns" element={<Campaigns />} />
                 <Route path="/dm-flows" element={<DmFlows />} />
                 <Route path="/meetings" element={<Meetings />} />
                 <Route path="/crm" element={<CRM />} />
-                <Route path="/waba" element={<Waba />} />
                 <Route path="/templates" element={<Templates />} />
                 <Route path="/webhook-status" element={<WebhookStatus />} />
-                <Route path="/whatsapp" element={<Navigate to="/waba" replace />} />
+                <Route path="/waba" element={<Navigate to="/settings?tab=whatsapp" replace />} />
+                <Route path="/whatsapp" element={<Navigate to="/settings?tab=whatsapp" replace />} />
                 <Route path="/settings" element={<Settings />} />
               </Route>
             </Route>

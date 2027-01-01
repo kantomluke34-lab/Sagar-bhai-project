@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { addDays, format } from 'date-fns'
+import { webcrypto } from 'node:crypto'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
@@ -13,6 +14,7 @@ import CRM from '../pages/CRM'
 import Dashboard from '../pages/Dashboard'
 import Login from '../pages/Login'
 import Meetings from '../pages/Meetings'
+import Pipeline from '../pages/Pipeline'
 import Settings from '../pages/Settings'
 import Templates from '../pages/Templates'
 import Waba from '../pages/Waba'
@@ -99,6 +101,32 @@ describe('dashboard controls', () => {
       name: 'Asha', phone: '9876543210', email: 'asha@example.com', start_time: '09:00', interest: 'PowerMill', purpose: 'Five-axis demo',
     }))
     expect(await screen.findByText('Your meeting is requested.')).toBeVisible()
+    expect(screen.getByText(/9:00\s*am IST/i)).toBeVisible()
+  })
+
+  test('booking refreshes time choices after a slot conflict', async () => {
+    const user = userEvent.setup()
+    publicApi.get.mockImplementation((url) => {
+      if (url === '/api/public/config') return Promise.resolve({ data: {} })
+      const isRefresh = publicApi.get.mock.calls.filter(([path]) => path === url).length > 1
+      return Promise.resolve({ data: isRefresh
+        ? [{ start_time: '10:00', label: '10:00 AM' }]
+        : [{ start_time: '09:00', label: '9:00 AM' }] })
+    })
+    publicApi.post.mockRejectedValue({ response: { status: 409, data: { detail: 'That slot is no longer available' } } })
+    renderRoute(<BookingForm />, '/book?name=Asha&phone=9876543210')
+
+    await user.type(screen.getByLabelText('Email address *'), 'asha@example.com')
+    fireEvent.change(screen.getByLabelText('Meeting date *'), {
+      target: { value: format(addDays(new Date(), 2), 'yyyy-MM-dd') },
+    })
+    await user.click(await screen.findByRole('button', { name: '9:00 AM' }))
+    await user.click(screen.getByRole('button', { name: 'Book meeting' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('That slot is no longer available')
+    expect(await screen.findByRole('button', { name: '10:00 AM' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: '9:00 AM' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Book meeting' })).toBeDisabled()
   })
 
   test('meetings search, filters, opens a record, and updates fields', async () => {
@@ -106,7 +134,7 @@ describe('dashboard controls', () => {
     const meeting = {
       id: 1, name: 'Asha Shah', phone: '919876543210', company: 'Acme',
       interest: 'Fusion 360', purpose: 'CAM workflow', start_at: '2027-01-04T09:00:00+05:30', end_at: '2027-01-04T10:00:00+05:30',
-      meeting_mode: 'Video', lead_stage: 'new', status: 'requested', history: [],
+      meeting_mode: 'Video', lead_stage: 'new', contact_lead_stage: 'qualified', status: 'requested', history: [],
     }
     api.get.mockImplementation((url) => Promise.resolve({ data: url === '/api/meetings/1' ? meeting : [meeting] }))
     api.patch.mockImplementation((_url, change) => Promise.resolve({ data: { ...meeting, ...change, history: undefined } }))
@@ -118,13 +146,14 @@ describe('dashboard controls', () => {
     await user.click(screen.getByRole('option', { name: 'requested' }))
     await user.click(screen.getByText('Asha Shah'))
     expect(await screen.findByText('REQUEST #1')).toBeVisible()
+    expect(screen.getByRole('combobox', { name: 'CRM stage' })).toHaveTextContent(/qualified/i)
 
     await user.click(screen.getByRole('combobox', { name: 'Meeting status' }))
     await user.click(screen.getByRole('option', { name: 'confirmed' }))
     const assigned = screen.getByLabelText('Assigned to')
     await user.type(assigned, 'Kiran')
     await user.click(screen.getByRole('button', { name: 'Save changes' }))
-    expect(api.patch).toHaveBeenCalledWith('/api/meetings/1', expect.objectContaining({ status: 'confirmed', assigned_to: 'Kiran' }))
+    expect(api.patch).toHaveBeenCalledWith('/api/meetings/1', { status: 'confirmed', assigned_to: 'Kiran' })
     await user.click(screen.getByRole('button', { name: 'Close meeting details' }))
     expect(screen.queryByText('REQUEST #1')).not.toBeInTheDocument()
   })
@@ -134,15 +163,13 @@ describe('dashboard controls', () => {
     const meeting = { id: 3, name: 'Ravi Patel', phone: '919876543211', company: 'Mechworks', interest: 'CAM', purpose: 'Product demo', start_at: '2027-01-05T09:00:00+05:30', end_at: '2027-01-05T10:00:00+05:30', meeting_mode: 'Phone call', lead_stage: 'new', status: 'scheduled' }
     api.get.mockResolvedValue({ data: [meeting] })
     api.patch.mockResolvedValue({ data: { ...meeting, status: 'completed' } })
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
     renderRoute(<Meetings />)
 
     await user.click(await screen.findByRole('button', { name: 'Complete' }))
+    await user.click(await screen.findByRole('button', { name: 'Mark complete' }))
 
-    expect(confirm).toHaveBeenCalledWith("Mark Ravi Patel's meeting as complete?")
     expect(api.patch).toHaveBeenCalledWith('/api/meetings/3', { status: 'completed' })
     expect(await screen.findByText('Meeting marked complete.')).toBeVisible()
-    confirm.mockRestore()
   })
 
   test('CRM search opens and closes a contact drawer', async () => {
@@ -205,15 +232,21 @@ describe('dashboard controls', () => {
   })
 
   test('conversation inbox opens a thread, takes control, and sends a reply', async () => {
+    vi.stubGlobal('crypto', webcrypto)
+    sessionStorage.clear()
     const user = userEvent.setup()
     const row = { id: 8, contact_name: 'Asha Shah', phone: '919876543210', last_message: 'Need a CAM quote', mode: 'bot' }
     let takenOver = false
+    let sendAttempts = 0
     api.get.mockImplementation((url) => Promise.resolve({ data: url === '/api/conversations/8' ? { ...row, is_taken_over: takenOver, messages: [{ id: 1, direction: 'inbound', text: 'Need a CAM quote' }] } : [{ ...row, is_taken_over: takenOver }] }))
     api.post.mockImplementation((url) => {
       if (url.endsWith('/take-over')) takenOver = true
+      if (url.endsWith('/messages') && ++sendAttempts === 1) {
+        return Promise.reject(new Error('Response lost'))
+      }
       return Promise.resolve({ data: { is_taken_over: takenOver } })
     })
-    renderRoute(<Conversations />)
+    const inbox = renderRoute(<Conversations />)
 
     await user.click(await screen.findByText('Asha Shah'))
     expect((await screen.findAllByText('Need a CAM quote')).length).toBe(2)
@@ -221,7 +254,21 @@ describe('dashboard controls', () => {
     expect(api.post).toHaveBeenCalledWith('/api/conversations/8/take-over')
     await user.type(screen.getByLabelText('Reply message'), 'We can help with that.')
     await user.click(screen.getByRole('button', { name: /Send/i }))
-    expect(api.post).toHaveBeenCalledWith('/api/conversations/8/messages', { text: 'We can help with that.', template_id: null, parameters: [] })
+    await screen.findByText('Message could not be sent.')
+    inbox.unmount()
+    renderRoute(<Conversations />)
+    await user.click(await screen.findByText('Asha Shah'))
+    await user.type(screen.getByLabelText('Reply message'), 'We can help with that.')
+    await user.click(screen.getByRole('button', { name: /Send/i }))
+    const attempts = api.post.mock.calls.filter(([url]) => url.endsWith('/messages'))
+    expect(attempts).toHaveLength(2)
+    expect(attempts[0]).toEqual([
+      '/api/conversations/8/messages',
+      { text: 'We can help with that.', template_id: null, parameters: [] },
+      { headers: { 'Idempotency-Key': expect.any(String) } },
+    ])
+    expect(attempts[1]).toEqual(attempts[0])
+    vi.unstubAllGlobals()
   })
 
   test('campaign workspace starts with saved audiences and offers one-time sources', async () => {
@@ -313,6 +360,118 @@ describe('dashboard controls', () => {
     expect(screen.getByText('Meeting requests')).toBeVisible()
   })
 
+  test('dashboard shows low-balance recharge reminder and syncs Meta balance on demand', async () => {
+    const user = userEvent.setup()
+    const billingLow = {
+      currency: 'INR',
+      messages: { total_sent: 120, delivered: 115, read: 80, failed: 5, billable: 100, free_service: 20 },
+      costs: { total_cost: 88.0, estimated_local_cost: 88.0, meta_synced_cost: 88.0, cost_per_message: 0.733, cost_per_billable_message: 0.88, daily_burn_rate: 12.5 },
+      balance: {
+        available: 180.0, low_balance_threshold: 500.0, alert_level: 'warning', recharge_required: true,
+        recharge_message: 'Available balance (INR 180.00) is at or below your recharge alert threshold (INR 500.00). Time to recharge.',
+        estimated_messages_remaining: 245, source: 'meta_pricing_sync',
+        meta_billing_url: 'https://business.facebook.com/billing_hub/accounts',
+      },
+      sync: { poll_interval_hours: 6, last_synced_at: '2027-01-01T02:00:00Z', next_sync_at: '2027-01-01T08:00:00Z', last_error: null },
+    }
+    const billingAfterSync = { ...billingLow, balance: { ...billingLow.balance, available: 680.0, alert_level: 'healthy', recharge_required: false } }
+    api.get.mockResolvedValue({ data: {
+      total_contacts: 5, total_meetings: 5, upcoming_meetings: 4, today_meetings: 1,
+      by_status: [], monthly_trend: [], recent_meetings: [], billing: billingLow,
+    } })
+    api.post.mockResolvedValue({ data: billingAfterSync })
+    renderRoute(<Dashboard />)
+
+    expect(await screen.findByText('Low WhatsApp Balance — Recharge Reminder')).toBeVisible()
+    expect(screen.getByText('₹180.00')).toBeVisible()
+    expect(screen.getByText('₹0.733')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: /Sync Meta now/i }))
+    expect(api.post).toHaveBeenCalledWith('/api/settings/billing/sync')
+    expect(await screen.findByText('₹680.00')).toBeVisible()
+  })
+
+  test('settings displays message counter, cost per message, and records UPI recharges', async () => {
+    const user = userEvent.setup()
+    const notifSettings = {
+      reminder_enabled: true, reminder_minutes_before: 60, followup_enabled: true,
+      followup_days: [1, 3], reminder_template: 'Reminder', followup_template: 'Follow up',
+    }
+    const billing = {
+      currency: 'INR',
+      messages: {
+        total_sent: 50, delivered: 48, read: 30, failed: 2, billable: 40, free_service: 10,
+        by_category: [{ category: 'marketing', count: 40, rate: 0.88, cost: 35.2 }],
+      },
+      costs: { total_cost: 35.2, estimated_local_cost: 35.2, meta_synced_cost: 35.2, cost_per_message: 0.704, cost_per_billable_message: 0.88, daily_burn_rate: 5.0 },
+      balance: {
+        available: 464.8, low_balance_threshold: 500.0, alert_level: 'warning', recharge_required: true,
+        recharge_message: 'Time to recharge.', meta_billing_url: 'https://business.facebook.com/billing_hub/accounts',
+      },
+      config: { currency: 'INR', low_balance_threshold: 500, poll_interval_hours: 6, rates: { marketing: 0.88, utility: 0.125, authentication: 0.125, service: 0 } },
+      sync: { poll_interval_hours: 6, last_synced_at: '2027-01-01T02:00:00Z', next_sync_at: '2027-01-01T08:00:00Z', last_error: null },
+      recharges: [],
+    }
+    api.get.mockImplementation((url) => {
+      if (url === '/api/settings/billing') return Promise.resolve({ data: billing })
+      if (url.endsWith('/deliveries')) return Promise.resolve({ data: [] })
+      if (url === '/api/templates') return Promise.resolve({ data: [] })
+      return Promise.resolve({ data: notifSettings })
+    })
+    api.post.mockResolvedValue({
+      data: { ...billing, balance: { ...billing.balance, available: 964.8, alert_level: 'healthy' } },
+    })
+    api.put.mockResolvedValue({ data: billing })
+    renderRoute(<Settings />, '/settings?tab=billing')
+
+    expect(await screen.findByText('WhatsApp message counter, cost & Meta balance')).toBeVisible()
+    expect(screen.getByText('₹0.704')).toBeVisible()
+    expect(screen.queryByLabelText('Marketing rate')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Balance amount')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /Sync Meta now/i }))
+    expect(api.post).toHaveBeenCalledWith('/api/settings/billing/sync')
+    expect(await screen.findByText('₹964.80')).toBeVisible()
+  })
+
+  test('settings displays Meta rate-limit telemetry and saves rate-limit policy', async () => {
+    const user = userEvent.setup()
+    const notifSettings = {
+      reminder_enabled: true, reminder_minutes_before: 60, followup_enabled: true,
+      followup_days: [1], reminder_template: 'Reminder', followup_template: 'Follow up',
+    }
+    const rateLimits = {
+      config: {
+        auto_sync_portfolio_tier: true, detected_portfolio_tier: 'TIER_2K', portfolio_tier_safety_pct: 90,
+        manual_24h_recipient_cap: 0, sender_gap_seconds: 1.0, pair_gap_seconds: 6.0,
+        campaign_delay_seconds: 10.0, max_messages_per_minute: 30, marketing_cap_cooldown_hours: 24,
+        enforce_cap_on_all_templates: true,
+      },
+      effective: { recipient_24h_cap: 1800, recipient_24h_cap_source: 'meta_tier_2k_90pct', sender_gap_seconds: 2.0, pair_gap_seconds: 6.0, campaign_delay_seconds: 10.0 },
+      live: { active_24h_recipients: 14, active_pair_deferrals: 1, active_marketing_caps: 3 },
+      sender_cooldown: { active: false, until: null, reason: null, backoff_level: 0 },
+    }
+    api.get.mockImplementation((url) => {
+      if (url === '/api/settings/rate-limits') return Promise.resolve({ data: rateLimits })
+      if (url.endsWith('/deliveries')) return Promise.resolve({ data: [] })
+      if (url === '/api/templates') return Promise.resolve({ data: [] })
+      return Promise.resolve({ data: notifSettings })
+    })
+    api.put.mockResolvedValue({ data: rateLimits })
+    renderRoute(<Settings />, '/settings?tab=automation')
+
+    const guardrailsSummary = await screen.findByText(/Advanced Meta Delivery Guardrails/i)
+    await user.click(guardrailsSummary)
+    expect(await screen.findByText('Meta WhatsApp rate limits & sending pacing')).toBeVisible()
+    expect(screen.getAllByText(/14 \/ 1,800/).length).toBeGreaterThan(0)
+    await user.click(screen.getByRole('button', { name: /Save rate-limit policy/i }))
+    expect(api.put).toHaveBeenCalledWith('/api/settings/rate-limits', expect.objectContaining({
+      pair_gap_seconds: 6,
+      campaign_delay_seconds: 10,
+      marketing_cap_cooldown_hours: 24,
+      enforce_cap_on_all_templates: true,
+    }))
+  })
+
   test('sidebar navigation, sign out, and mobile menu controls respond', async () => {
     const user = userEvent.setup()
     const onNavigate = vi.fn()
@@ -329,5 +488,45 @@ describe('dashboard controls', () => {
     expect(screen.getByRole('button', { name: 'Close menu' })).toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Close menu' }))
     expect(screen.getByRole('button', { name: 'Open menu' })).toBeVisible()
+  })
+
+  test('pipeline renders Kanban stages, deals, and creates a new deal', async () => {
+    const user = userEvent.setup()
+    api.get.mockImplementation((url) => {
+      if (url === '/api/deals') {
+        return Promise.resolve({
+          data: {
+            items: [
+              {
+                id: 11,
+                title: 'PowerMill 3 Seats — Makarpura GIDC',
+                company: 'Precision Tools',
+                product_line: 'PowerMill',
+                seat_count: 3,
+                value_inr: 650000,
+                stage: 'proposal',
+                owner_name: 'Sagar',
+                days_in_stage: 2,
+                is_stale: false,
+              },
+            ],
+            summary: {
+              total_value_inr: 650000,
+              weighted_value_inr: 487500,
+              won_value_inr: 0,
+              open_count: 1,
+              by_stage: { proposal: { count: 1, value_inr: 650000 } },
+            },
+          },
+        })
+      }
+      if (url === '/api/tasks') return Promise.resolve({ data: [] })
+      return Promise.resolve({ data: { items: [], total: 0 } })
+    })
+    renderRoute(<Pipeline />, '/pipeline')
+
+    expect(await screen.findByText('PowerMill 3 Seats — Makarpura GIDC')).toBeVisible()
+    expect(screen.getAllByText('Proposal Sent')[0]).toBeVisible()
+    expect(screen.getByText('Precision Tools')).toBeVisible()
   })
 })

@@ -71,10 +71,14 @@ def test_postgres_auth_booking_and_calendar_api(tmp_path) -> None:
             },
         )
         assert changed.status_code == 200
+        assert "access_token" in changed.json()
+        # The pre-change token must be rejected immediately after password rotation.
+        assert client.get("/api/auth/me", headers=headers).status_code == 401
         relogin = client.post(
             "/api/auth/login", json={"username": "admin", "password": "replacement-password"}
         )
         assert relogin.status_code == 200
+        headers = {"Authorization": f"Bearer {relogin.json()['access_token']}"}
 
         meeting_day = date.today() + timedelta(days=2)
         while meeting_day.weekday() == 6:
@@ -316,7 +320,10 @@ def test_postgres_auth_booking_and_calendar_api(tmp_path) -> None:
             ]
             == "opted_out"
         )
-        client.app.state.waba.send_template = AsyncMock(return_value="wamid.campaign.integration")
+        async def send_campaign_template(*args, before_send, **kwargs):
+            return "wamid.campaign.integration" if await before_send() else None
+
+        client.app.state.waba.send_template = AsyncMock(side_effect=send_campaign_template)
         campaign = client.post(
             "/api/campaigns",
             headers={**headers, "Idempotency-Key": "integration-waba-campaign-1"},
@@ -404,14 +411,17 @@ def test_postgres_auth_booking_and_calendar_api(tmp_path) -> None:
             assert workload["campaign"]["id"] == retry["id"]
             queued = workload["deliveries"][0]
             await repo.update_message_status("wamid.synthetic.rate-limit", "delivered")
-            assert not await repo.reserve_campaign_retry(retry["retry_of_run_id"], queued["delivery_id"], queued["phone"])
+            token = workload["run"]["worker_token"]
+            assert not await repo.reserve_campaign_delivery(
+                retry["id"], workload["run"]["id"], token, queued["delivery_id"], queued["phone"]
+            )
             async with repo.database.session_factory() as session:
                 skipped = await session.get(CampaignDelivery, queued["delivery_id"])
                 assert skipped.status == "skipped"
                 assert await session.scalar(
                     select(CampaignRun.id).where(CampaignRun.id == skipped.run_id)
                 ) == workload["run"]["id"]
-            await repo.finish_campaign_run(retry["id"], workload["run"]["id"])
+            await repo.finish_campaign_run(retry["id"], workload["run"]["id"], token)
 
         client.portal.call(verify_retry_after_rate_limit)
         archived = client.delete(
